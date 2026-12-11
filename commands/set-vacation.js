@@ -270,7 +270,13 @@ module.exports = {
             const channelMenu = new ChannelSelectMenuBuilder()
                 .setCustomId('vac_channel_select')
                 .setPlaceholder('Select a notification channel')
-                .addChannelTypes(ChannelType.GuildText);
+                .addChannelTypes(
+                    ChannelType.GuildText,
+                    ChannelType.GuildAnnouncement,
+                    ChannelType.GuildPublicThread,
+                    ChannelType.GuildPrivateThread,
+                    ChannelType.GuildNewsThread
+                );
             const row = new ActionRowBuilder().addComponents(channelMenu);
             const backRow = new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId('vac_back_main').setLabel('Back').setStyle(ButtonStyle.Secondary)

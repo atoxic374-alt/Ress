@@ -1391,7 +1391,8 @@ async function syncTicketLogMessage({
   channelId,
   actionText,
   actor = null,
-  transcriptFile = null
+  transcriptFile = null,
+  fast = false
 }) {
   const logChannelId = config?.logChannelId;
   if (!guild || !ticket || !logChannelId) return false;
@@ -1460,13 +1461,20 @@ async function syncTicketLogMessage({
 
   let targetMessage = null;
   if (ticket.logMessageId) {
-    const existing = await retryAsync(() => logChannel.messages.fetch(ticket.logMessageId).catch(() => null), 2).catch(() => null);
+    const existing = fast
+      ? (logChannel.messages.cache.get(ticket.logMessageId)
+        || await logChannel.messages.fetch(ticket.logMessageId).catch(() => null))
+      : await retryAsync(() => logChannel.messages.fetch(ticket.logMessageId).catch(() => null), 2).catch(() => null);
     if (existing?.editable) {
-      targetMessage = await retryAsync(() => existing.edit(payload).catch(() => null), 2).catch(() => null);
+      targetMessage = fast
+        ? await existing.edit(payload).catch(() => null)
+        : await retryAsync(() => existing.edit(payload).catch(() => null), 2).catch(() => null);
     }
   }
   if (!targetMessage) {
-    targetMessage = await retryAsync(() => logChannel.send(payload).catch(() => null), 2).catch(() => null);
+    targetMessage = fast
+      ? await logChannel.send(payload).catch(() => null)
+      : await retryAsync(() => logChannel.send(payload).catch(() => null), 2).catch(() => null);
     if (!targetMessage) {
       ticket.logSyncFailedAt = Date.now();
       ticket.logSyncError = 'LOG_MESSAGE_SEND_FAILED';
@@ -8033,19 +8041,19 @@ function registerHandlers(client) {
         }
 
         if (id.startsWith('ticket_down2_') || id.startsWith('ticket_down_') || id.startsWith('ticket_up1_') || id.startsWith('ticket_up2_')) {
-          await interaction.deferReply({ ephemeral: true }).catch((error) => logSilentError('ticket.rating.defer', error));
+          await interaction.deferUpdate().catch((error) => logSilentError('ticket.rating.defer-update', error));
           const { guildId, panelId, channelId } = parseTicketGuildPanelChannel(id, 2);
           const { panelId: resolvedPanelId, config, tickets, pendingRequests, ticket, actionChannelId } = getTicketContextFromInteraction(guildId, interaction, channelId, panelId);
           if (!ticket || interaction.channelId !== actionChannelId) {
-            await interaction.editReply(buildTicketMessagePayload('Error', '**لا توجد بيانات لهذا التكت.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Error', '**لا توجد بيانات لهذا التكت.**', { ephemeral: true }));
             return;
           }
           if (ticket.status !== 'closed') {
-            await interaction.editReply(buildTicketMessagePayload('Alert', '**أزرار النقاط متاحة بعد إغلاق التكت فقط.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Alert', '**أزرار النقاط متاحة بعد إغلاق التكت فقط.**', { ephemeral: true }));
             return;
           }
           if (!canManagePostCloseControls(interaction, ticket, config)) {
-            await interaction.editReply(buildTicketMessagePayload('Perm', '**ليس لديك صلاحية اعطاء نقاط.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Perm', '**ليس لديك صلاحية اعطاء نقاط.**', { ephemeral: true }));
             return;
           }
 
@@ -8056,7 +8064,7 @@ function registerHandlers(client) {
           const respName = ticket.transferredTo || reasonName || 'ticket';
           const targetId = ticket.pointsReceiverId || ticket.claimedBy;
           if (!targetId) {
-            await interaction.editReply(buildTicketMessagePayload('Failed', '**لا يوجد مستلم مرتبط بهذا التكت للنقاط.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Failed', '**لا يوجد مستلم مرتبط بهذا التكت للنقاط.**', { ephemeral: true }));
             return;
           }
 
@@ -8078,7 +8086,7 @@ function registerHandlers(client) {
           const existingAward = ticket.pointAward && typeof ticket.pointAward === 'object' ? ticket.pointAward : persistedTicketAward;
           if (existingAward) {
             if (existingAward.actorId === interaction.user.id) {
-              await interaction.editReply({
+              await interaction.followUp({
                 ...buildTicketMessagePayload(
                   'Points',
                   `**أنت بالفعل وضعت ${existingAward.delta > 0 ? '+' : ''}${existingAward.delta} نقطة لهذا الإداري.**\n**هل تريد التراجع؟**`,
@@ -8087,7 +8095,7 @@ function registerHandlers(client) {
                 components: buildPointRevertControls(guildId, resolvedPanelId, channelId)
               });
             } else {
-              await interaction.editReply(buildTicketMessagePayload(
+              await interaction.followUp(buildTicketMessagePayload(
                 'Points',
                 `**المسؤول :** <@${existingAward.actorId}>\n**أعطى الإداري بالفعل :** ${existingAward.delta > 0 ? '+' : ''}${existingAward.delta} نقطة.`,
                 { ephemeral: true }
@@ -8100,7 +8108,7 @@ function registerHandlers(client) {
           const next = Math.max(0, total + delta);
           const actualDelta = next - total;
           if (actualDelta === 0) {
-            await interaction.editReply(buildTicketMessagePayload('Points', '**لا توجد نقاط كافية لتنفيذ هذا الخصم.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Points', '**لا توجد نقاط كافية لتنفيذ هذا الخصم.**', { ephemeral: true }));
             return;
           }
           if (typeof existing === 'object' && existing !== null) {
@@ -8136,18 +8144,25 @@ function registerHandlers(client) {
           };
           ticketPointClaims[ticketPointKey] = ticket.pointAward;
           await savePointsDurably(points);
+          setGuildData(guildId, config, tickets, pendingRequests || {}, resolvedPanelId);
+          await interaction.followUp(buildTicketMessagePayload('تم', `**تم تعديل النقاط (${actualDelta > 0 ? '+' : ''}${actualDelta}) للمستلم.**`, { ephemeral: true }));
 
-          await syncTicketLogMessage({
+          // The award is durably saved above. Do not make the button response
+          // wait for Discord log-channel fetch/edit requests.
+          void syncTicketLogMessage({
             guild: interaction.guild,
             config,
             ticket,
             channelId,
             actionText: `تم تعديل النقاط عن طريق : <@${interaction.user.id}> (${actualDelta > 0 ? '+' : ''}${actualDelta})`,
-            actor: interaction.user
+            actor: interaction.user,
+            fast: true
+          }).then(() => {
+            setGuildData(guildId, config, tickets, pendingRequests || {}, resolvedPanelId);
+          }).catch((error) => {
+            logSilentError('ticket.points.log-sync', error);
+            setGuildData(guildId, config, tickets, pendingRequests || {}, resolvedPanelId);
           });
-
-          setGuildData(guildId, config, tickets, pendingRequests || {}, resolvedPanelId);
-          await interaction.editReply(buildTicketMessagePayload('تم', `**تم تعديل النقاط (${actualDelta > 0 ? '+' : ''}${actualDelta}) للمستلم.**`, { ephemeral: true }));
           return;
         }
 
@@ -8207,22 +8222,22 @@ function registerHandlers(client) {
           const panelId = findTicketPanel(guildId, channelId, 'default');
           const { panelId: resolvedPanelId, config, tickets, pendingRequests, ticket, actionChannelId } = getTicketContextFromInteraction(guildId, interaction, channelId, panelId);
           if (!ticket || interaction.channelId !== actionChannelId) {
-            await interaction.editReply(buildTicketMessagePayload('Error', '**لا توجد بيانات لهذا التكت.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Error', '**لا توجد بيانات لهذا التكت.**', { ephemeral: true }));
             return;
           }
           if (ticket.status !== 'closed') {
-            await interaction.editReply(buildTicketMessagePayload('Alert', '**هذه الأزرار متاحة بعد إغلاق التكت فقط.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Alert', '**هذه الأزرار متاحة بعد إغلاق التكت فقط.**', { ephemeral: true }));
             return;
           }
           if (!canManagePostCloseControls(interaction, ticket, config)) {
-            await interaction.editReply(buildTicketMessagePayload('Perms', '**ليس لديك صلاحية هذا الإجراء.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Perms', '**ليس لديك صلاحية هذا الإجراء.**', { ephemeral: true }));
             return;
           }
 
           const isMember = id.startsWith('ticket_toggle_member_');
           const targetId = isMember ? ticket.memberId : ticket.claimedBy;
           if (!targetId) {
-            await interaction.editReply(buildTicketMessagePayload('Alert', '**لا يوجد مستخدم مرتبط بهذا الزر.**', { ephemeral: true }));
+            await interaction.followUp(buildTicketMessagePayload('Alert', '**لا يوجد مستخدم مرتبط بهذا الزر.**', { ephemeral: true }));
             return;
           }
 

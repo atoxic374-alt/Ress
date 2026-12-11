@@ -1,4 +1,12 @@
 const { ButtonBuilder, ActionRowBuilder, ButtonStyle, StringSelectMenuBuilder, UserSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, RoleSelectMenuBuilder, ChannelSelectMenuBuilder, ChannelType, MessageFlags } = require('discord.js');
+
+const SUPPORTED_PROMOTE_CHANNEL_TYPES = [
+    ChannelType.GuildText,
+    ChannelType.GuildAnnouncement,
+    ChannelType.GuildPublicThread,
+    ChannelType.GuildPrivateThread,
+    ChannelType.GuildNewsThread
+];
 const fs = require('fs');
 const path = require('path');
 const ms = require('ms');
@@ -567,7 +575,7 @@ async function handleSetupStep(interaction, context) {
             const channelSelect = new ChannelSelectMenuBuilder()
                 .setCustomId('promote_setup_log_channel')
                 .setPlaceholder(' اختر روم السجلات...')
-                .setChannelTypes([ChannelType.GuildText]);
+                .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
 
             const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -866,7 +874,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('promote_setup_log_channel')
             .setPlaceholder(' اختر روم السجلات...')
-            .setChannelTypes([ChannelType.GuildText]);
+            .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -888,7 +896,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('promote_setup_log_channel')
             .setPlaceholder(' اختر روم السجلات...')
-            .setChannelTypes([ChannelType.GuildText]);
+            .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -911,7 +919,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('promote_setup_menu_channel')
             .setPlaceholder(' اختر روم المنيو التفاعلي...')
-            .setChannelTypes([ChannelType.GuildText]);
+            .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -5352,7 +5360,7 @@ async function handleEditLogChannel(interaction, context) {
     const channelSelect = new ChannelSelectMenuBuilder()
         .setCustomId('promote_edit_log_channel_select')
         .setPlaceholder(' اختر روم السجلات الجديدة...')
-        .setChannelTypes([ChannelType.GuildText]);
+        .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
 
     const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -5366,7 +5374,7 @@ async function handleEditMenuChannel(interaction, context) {
     const channelSelect = new ChannelSelectMenuBuilder()
         .setCustomId('promote_edit_menu_channel_select')
         .setPlaceholder(' اختر روم المنيو الجديدة...')
-        .setChannelTypes([ChannelType.GuildText]);
+        .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
 
     const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 

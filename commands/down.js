@@ -1,4 +1,12 @@
 const { ButtonBuilder, ActionRowBuilder, ButtonStyle, StringSelectMenuBuilder, UserSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, RoleSelectMenuBuilder, ChannelSelectMenuBuilder, ChannelType, MessageFlags, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SectionBuilder, ThumbnailBuilder } = require('discord.js');
+
+const SUPPORTED_DOWN_CHANNEL_TYPES = [
+    ChannelType.GuildText,
+    ChannelType.GuildAnnouncement,
+    ChannelType.GuildPublicThread,
+    ChannelType.GuildPrivateThread,
+    ChannelType.GuildNewsThread
+];
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -187,12 +195,14 @@ async function createPermanentMenu(client, channelId) {
                 // Recreate only when Discord confirms the previous message is gone.
                 console.log('Previous menu message not found, creating new one');
                 settings.menuMessageId = null;
+                settings.menuThreadId = null;
             }
         }
 
-        // Create new menu message
+        // Post directly to the selected destination (including an existing thread/post).
         try {
             message = await channel.send(menuPayload);
+            settings.menuThreadId = null;
 
             // Store the message ID for future updates
             settings.menuMessageId = message.id;
@@ -532,7 +542,7 @@ async function handleSetupStep(interaction, context) {
             const channelSelect = new ChannelSelectMenuBuilder()
                 .setCustomId('down_setup_log_channel')
                 .setPlaceholder(' اختر قناة السجلات...')
-                .setChannelTypes([ChannelType.GuildText]);
+                .setChannelTypes(SUPPORTED_DOWN_CHANNEL_TYPES);
 
             const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -668,7 +678,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('down_setup_log_channel')
             .setPlaceholder(' اختر قناة السجلات...')
-            .setChannelTypes([ChannelType.GuildText]);
+            .setChannelTypes(SUPPORTED_DOWN_CHANNEL_TYPES);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -697,7 +707,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('down_setup_log_channel')
             .setPlaceholder(' اختر قناة السجلات...')
-            .setChannelTypes([ChannelType.GuildText]);
+            .setChannelTypes(SUPPORTED_DOWN_CHANNEL_TYPES);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -727,7 +737,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('down_setup_menu_channel')
             .setPlaceholder(' اختر قناة المنيو...')
-            .setChannelTypes([ChannelType.GuildText]);
+            .setChannelTypes(SUPPORTED_DOWN_CHANNEL_TYPES);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -2419,7 +2429,7 @@ async function handleEditLogChannel(interaction, context) {
     const channelSelect = new ChannelSelectMenuBuilder()
         .setCustomId('down_edit_log_channel_select')
         .setPlaceholder(' اختر روم السجلات الجديدة...')
-        .setChannelTypes([ChannelType.GuildText]);
+        .setChannelTypes(SUPPORTED_DOWN_CHANNEL_TYPES);
 
     const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -2433,7 +2443,7 @@ async function handleEditMenuChannel(interaction, context) {
     const channelSelect = new ChannelSelectMenuBuilder()
         .setCustomId('down_edit_menu_channel_select')
         .setPlaceholder(' اختر قناة المنيو الجديدة...')
-        .setChannelTypes([ChannelType.GuildText]);
+        .setChannelTypes(SUPPORTED_DOWN_CHANNEL_TYPES);
 
     const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 

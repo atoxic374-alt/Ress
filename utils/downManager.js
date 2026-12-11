@@ -176,14 +176,16 @@ class DownManager {
     sendDownLog(channel, data) {
         if (!channel) return Promise.resolve(null);
         return (async () => {
-            const message = await channel.send({
+            const payload = {
                 components: [this.createDownLogContainer(data)],
                 flags: MessageFlags.IsComponentsV2
-            });
+            };
+            const message = await channel.send(payload);
+            const destination = channel;
             const separatorFiles = this.getSeparatorAttachments();
             if (separatorFiles.length > 0) {
                 try {
-                    await channel.send({ files: separatorFiles });
+                    await destination.send({ files: separatorFiles });
                 } catch (error) {
                     console.error('تعذر إرسال الخط الفاصل بعد سجل الداون:', error);
                 }

@@ -1,5 +1,13 @@
 const { getBotConfigPath } = require('../utils/storagePaths');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, ComponentType, StringSelectMenuBuilder, ChannelSelectMenuBuilder, RoleSelectMenuBuilder, UserSelectMenuBuilder, AttachmentBuilder, ChannelType, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SectionBuilder, ThumbnailBuilder, MediaGalleryBuilder, MediaGalleryItemBuilder, MessageFlags } = require('discord.js');
+
+const SUPPORTED_RESP_CHANNEL_TYPES = [
+    ChannelType.GuildText,
+    ChannelType.GuildAnnouncement,
+    ChannelType.GuildPublicThread,
+    ChannelType.GuildPrivateThread,
+    ChannelType.GuildNewsThread
+];
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
@@ -923,7 +931,12 @@ async function updateEmbedMessage(client, targetGuildId = null) {
                 if (!message && embedData.messageId && embedData.channelId) {
                     const channel = await client.channels.fetch(embedData.channelId).catch(() => null);
                     if (channel) {
-                        message = await channel.messages.fetch(embedData.messageId).catch(() => null);
+                        const messageChannel = embedData.threadId && channel.threads
+                            ? await channel.threads.fetch(embedData.threadId).catch(() => null)
+                            : channel;
+                        if (messageChannel) {
+                            message = await messageChannel.messages.fetch(embedData.messageId).catch(() => null);
+                        }
                     }
                 }
 
@@ -946,10 +959,12 @@ async function updateEmbedMessage(client, targetGuildId = null) {
                     }
                     const sendOptions = { ...editOptions };
                     if (sendOptions.content === null) delete sendOptions.content;
-                    const newMessage = await fallbackChannel.send(sendOptions);
+                    const sendResult = await sendToRespChannel(fallbackChannel, sendOptions, 'عرض المسؤوليات');
+                    const newMessage = sendResult.message;
                     embedMessages.set(guildId, {
                         messageId: newMessage.id,
-                        channelId: fallbackChannel.id,
+                        channelId: sendResult.destination.parentId || fallbackChannel.id,
+                        threadId: sendResult.destination.isThread?.() ? sendResult.destination.id : null,
                         message: newMessage,
                         format
                     });
@@ -1049,7 +1064,7 @@ async function handleSuggestionModal(interaction, client) {
             .setTimestamp()
             .setFooter({ text: `اي دي المقترح : ${interaction.user.id}` });
         
-        await channel.send({ embeds: [suggestionEmbed] });
+        await sendToRespChannel(channel, { embeds: [suggestionEmbed] }, `اقتراح ${interaction.user.username}`);
         
         await interaction.reply({
             content: 'Done ✅️',
@@ -1567,10 +1582,11 @@ async function handleApplyRespModal(interaction, client) {
             respName,
             reason
         });
-        await channel.send({
+        const applicationPost = await sendToRespChannel(channel, {
             components: [applicationContainer, row],
             flags: MessageFlags.IsComponentsV2
-        });
+        }, `طلب مسؤولية • ${respName}`);
+        const applicationDestination = applicationPost.destination;
 
         // إرسال صورة المسؤولية بعد الإيمبد كمرفق فعلي (وليس رابط نصي)
         const defaultSeparator = 'https://cdn.discordapp.com/attachments/1446184605056106690/1447086623954173972/colors-5.png?ex=693657f0&is=69350670&hm=126e0ab559dc0a642e9672d1c0d1a3e62d10a704b14fa25c46460870b67d9682&';
@@ -1578,10 +1594,10 @@ async function handleApplyRespModal(interaction, client) {
         const separatorAttachment = await createImageAttachment(separatorImageUrl);
 
         if (separatorAttachment) {
-            await channel.send({ files: [separatorAttachment] }).catch(err => console.error('Failed to send separator image attachment:', err));
+            await applicationDestination.send({ files: [separatorAttachment] }).catch(err => console.error('Failed to send separator image attachment:', err));
         } else {
             // fallback آمن: إذا تعذر جلب الصورة كمرفق نحاول إرسال الرابط مباشرة
-            await channel.send({ content: separatorImageUrl }).catch(err => console.error('Failed to send separator image fallback URL:', err));
+            await applicationDestination.send({ content: separatorImageUrl }).catch(err => console.error('Failed to send separator image fallback URL:', err));
         }
 
         // تعيين الكولداون للمستخدم بعد إرسال الطلب بنجاح
@@ -2248,13 +2264,13 @@ module.exports = {
                             new ActionRowBuilder().addComponents(
                                 new ChannelSelectMenuBuilder()
                                     .setCustomId(`resp_setup_suggestions_${message.id}`)
-                                    .setChannelTypes(ChannelType.GuildText)
+                                    .setChannelTypes(SUPPORTED_RESP_CHANNEL_TYPES)
                                     .setPlaceholder('اختر روم الاقتراحات')
                             ),
                             new ActionRowBuilder().addComponents(
                                 new ChannelSelectMenuBuilder()
                                     .setCustomId(`resp_setup_embed_${message.id}`)
-                                    .setChannelTypes(ChannelType.GuildText)
+                                    .setChannelTypes(SUPPORTED_RESP_CHANNEL_TYPES)
                                     .setPlaceholder('اختر روم عرض المسؤوليات')
                             )
                         ],
@@ -2345,7 +2361,7 @@ module.exports = {
                             new ActionRowBuilder().addComponents(
                                 new ChannelSelectMenuBuilder()
                                     .setCustomId(`resp_apply_room_${message.id}`)
-                                    .setChannelTypes(ChannelType.GuildText)
+                                    .setChannelTypes(SUPPORTED_RESP_CHANNEL_TYPES)
                                     .setPlaceholder('Search/Select Apply Room')
                             )
                         ],
@@ -3069,7 +3085,8 @@ function updateStoredEmbedData(targetGuildId = null) {
         if (!config.guilds[guildId]) config.guilds[guildId] = {};
         config.guilds[guildId].embedData = {
             messageId: embedData.messageId,
-            channelId: embedData.channelId
+            channelId: embedData.channelId,
+            threadId: embedData.threadId || null
         };
     }
 
@@ -3087,6 +3104,7 @@ function loadEmbedData(client) {
                     embedMessages.set(guildId, {
                         messageId: guildConfig.embedData.messageId,
                         channelId: guildConfig.embedData.channelId,
+                        threadId: guildConfig.embedData.threadId || null,
                         message: null // سيتم إعادة بنائه عند الحاجة
                     });
                 }
@@ -3128,6 +3146,11 @@ async function sendResponsibilitiesEmbed(channel, client) {
     }
 }
 
+// Send directly to the selected destination. Existing forum posts are thread channels.
+async function sendToRespChannel(channel, payload) {
+    return { message: await channel.send(payload), destination: channel };
+}
+
 // دالة لإرسال رسالة المسؤوليات (Embed أو Text أو Container V2)
 async function sendResponsibilitiesMessage(channel, client, format = 'embed') {
     try {
@@ -3135,37 +3158,42 @@ async function sendResponsibilitiesMessage(channel, client, format = 'embed') {
         const guildId = channel.guild.id;
         const components = createSuggestionComponents();
         let message;
+        let destination = channel;
 
         if (format === 'text') {
             const parts = splitText(createResponsibilitiesText(responsibilities, guildId));
             for (let i = 0; i < parts.length; i++) {
-                const sentMessage = await channel.send({
+                const result = await sendToRespChannel(destination, {
                     content: parts[i],
                     components: i === parts.length - 1 ? components : []
-                });
-                if (i === parts.length - 1) {
-                    message = sentMessage;
-                }
+                }, 'عرض المسؤوليات');
+                destination = result.destination;
+                if (i === parts.length - 1) message = result.message;
             }
         } else if (format === 'container') {
             const config = readJSONFile(DATA_FILES.respConfig, { guilds: {} });
             const imageUrl = config.guilds?.[guildId]?.globalImageUrl;
             const imageAttachment = imageUrl ? await createImageAttachment(imageUrl) : null;
             const containers = createResponsibilitiesContainerComponents(responsibilities, guildId, imageAttachment);
-            message = await channel.send({
+            const result = await sendToRespChannel(channel, {
                 components: [...containers, ...components],
                 files: imageAttachment ? [imageAttachment] : [],
                 flags: MessageFlags.IsComponentsV2
-            });
+            }, 'عرض المسؤوليات');
+            message = result.message;
+            destination = result.destination;
         } else {
             const embed = createResponsibilitiesEmbed(responsibilities, guildId);
-            message = await channel.send({ embeds: [embed], components });
+            const result = await sendToRespChannel(channel, { embeds: [embed], components }, 'عرض المسؤوليات');
+            message = result.message;
+            destination = result.destination;
             format = 'embed';
         }
 
         embedMessages.set(guildId, {
             messageId: message.id,
-            channelId: channel.id,
+            channelId: destination.parentId || channel.id,
+            threadId: destination.isThread?.() ? destination.id : null,
             message,
             format
         });
