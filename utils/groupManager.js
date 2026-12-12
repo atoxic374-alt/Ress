@@ -278,12 +278,17 @@ function groupLogFieldLines(key, value) {
 function groupIssueSummary(issues) {
   if (!Array.isArray(issues) || !issues.length) return 'لا توجد تفاصيل إضافية.';
   const counts = new Map();
+  const users = [];
   for (const issue of issues) {
     const rawType = typeof issue === 'object' && issue ? issue.type : String(issue);
     const label = GROUP_LOG_TRANSLATIONS[String(rawType)] || String(rawType || 'غير معروف');
     counts.set(label, Number(counts.get(label) || 0) + 1);
+    const userId = issue && typeof issue === 'object' ? String(issue.userId || '') : '';
+    if (/^\d{16,20}$/.test(userId) && !users.includes(userId)) users.push(userId);
   }
-  return [...counts.entries()].slice(0, 6).map(([label, count]) => `${label}: ${count}`).join(' • ').slice(0, 900);
+  const summary = [...counts.entries()].slice(0, 6).map(([label, count]) => `**${label} :** ${count}`).join(' • ');
+  const affected = users.length ? ` • **الأعضاء :** ${users.slice(0, 6).map(id => `<@${id}>`).join('، ')}` : '';
+  return `${summary}${affected}`.slice(0, 1200);
 }
 function groupLogValue(key, value, depth = 0) {
   if (value == null || value === '') return '—';
@@ -294,9 +299,9 @@ function groupLogValue(key, value, depth = 0) {
   }
   const rawValue = String(value);
   const stringValue = GROUP_LOG_TRANSLATIONS[rawValue] || rawValue.slice(0, 300);
-  // Logs must never ping users. Keep identifiers readable for diagnostics
-  // without turning them into Discord mentions.
-  if (/^(userId|ownerId|from|to)$/.test(key) && /^\d{16,20}$/.test(stringValue)) return `\`${stringValue}\``;
+  // Keep the normal Discord mention appearance, while logGroupEvent disables
+  // mention parsing so nobody receives a notification from the log.
+  if (/^(userId|ownerId|from|to)$/.test(key) && /^\d{16,20}$/.test(stringValue)) return `<@${stringValue}>`;
   if (key === 'groupId') return `\`#${stringValue}\``;
   if (key === 'enabled' || key === 'resolved' || key === 'ok') return ['1', 'true', 'yes'].includes(stringValue.toLowerCase()) ? 'نعم' : 'لا';
   return stringValue;
@@ -324,16 +329,16 @@ async function logGroupEvent(guild, event, details = {}, actorId = null) {
     if (compactMembership) delete logDetails.reason;
     const [title, description] = groupEventView(event, logDetails);
     const fields = Object.entries(logDetails).filter(([, value]) => value !== undefined && value !== null).slice(0, 12);
-    const actor = actorId ? `ID: \`${String(actorId).replace(/[^0-9]/g, '')}\`` : 'النظام';
+    const actor = actorId ? `<@${String(actorId).replace(/[^0-9]/g, '')}>` : 'النظام';
     const visibleFields = fields;
     const fieldLines = visibleFields.flatMap(([key, value]) => groupLogFieldLines(key, value));
     const fieldText = fieldLines.length
       ? fieldLines.join('\n')
       : '**التفاصيل :** لا توجد تفاصيل إضافية.';
     const container = new ContainerBuilder().setAccentColor(colorToNumber(colorManager.getColor?.() || '#5865F2'));
-    const header = [new TextDisplayBuilder().setContent(`## ${title}`), new TextDisplayBuilder().setContent(`**الحدث :** ${description}\n**المنفذ :** ${actor}`)];
+    const header = [new TextDisplayBuilder().setContent(`## ${title}`), new TextDisplayBuilder().setContent(`**الحدث :** *${description}*\n**المنفذ :** ${actor}`)];
     const body = new TextDisplayBuilder().setContent(fieldText.slice(0, 3800));
-    const footer = new TextDisplayBuilder().setContent(`-# ${guild.name ? String(guild.name).slice(0, 100) : guild.id} • لوق القروبات`);
+    const footer = new TextDisplayBuilder().setContent(`-# *${guild.name ? String(guild.name).slice(0, 100) : guild.id} • لوق القروبات*`);
     const icon = guild.iconURL?.({ extension: 'png', size: 128 });
     if (icon) container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(header).setThumbnailAccessory(new ThumbnailBuilder().setURL(icon)));
     else header.forEach(text => container.addTextDisplayComponents(text));
