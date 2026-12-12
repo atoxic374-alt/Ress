@@ -14,6 +14,7 @@ const locks = new Set();
 const pendingGroupEmoji = new Map();
 const orphanCleanupNextAt = new Map();
 const pendingGroupRoleColorUpdates = new Map();
+const threadReconcileTimers = new Map();
 function safe(s, n=100) { return String(s||'').replace(/[\u0000-\u001f]/g,'').slice(0,n); }
 function normalizeGroupAvatar(value) {
   const input = String(value || '').trim();
@@ -358,8 +359,14 @@ function isGroupMember(group, userId) {
 async function hasCurrentGroupMembership(guild, group, userId) {
   const id = String(userId || '');
   if (!isGroupMember(group, id) || !group?.role_id) return false;
-  const member = await guild.members.fetch(id).catch(() => null);
-  const role = guild.roles.cache.get(String(group.role_id)) || await guild.roles.fetch(String(group.role_id)).catch(() => null);
+  const member = await guild.members.fetch(id).catch(error => {
+    if (retryableDiscordError(error)) throw Object.assign(new Error('MEMBER_FETCH_FAILED'), { cause: error });
+    return null;
+  });
+  const role = guild.roles.cache.get(String(group.role_id)) || await guild.roles.fetch(String(group.role_id)).catch(error => {
+    if (retryableDiscordError(error)) throw Object.assign(new Error('ROLE_FETCH_FAILED'), { cause: error });
+    return null;
+  });
   return Boolean(member && role && member.roles?.cache?.has(role.id));
 }
 function selectMemberGroup(groups, userId, channelId, requestedGroupId = null) {
@@ -482,6 +489,7 @@ const topPanelMessageIds = new Map();
 const memberPanelRefreshTimers = new Map();
 const memberPanelRefreshChannels = new Map();
 const memberPanelMessageIds = new Map();
+const memberPanelLocks = new Map();
 const groupRoleSyncLocks = new Set();
 const groupResourceLocks = new Map();
 
@@ -517,8 +525,10 @@ async function withDiscordRetry(work, attempts = 3) {
 }
 async function restoreThreadMember(thread, userId) {
   if (!thread?.members?.add) return false;
+  // An archived thread is an intentional Discord state. Do not silently
+  // unarchive it while a periodic reconciliation is running.
+  if (thread.archived) return false;
   try {
-    if (thread.archived && thread.setArchived) await withDiscordRetry(() => thread.setArchived(false, 'Sync managed group thread access'), 3);
     await withDiscordRetry(() => thread.members.add(String(userId)), 3);
     return true;
   }
@@ -527,8 +537,10 @@ async function restoreThreadMember(thread, userId) {
 
 async function syncGroupThreadMembers(guild, group, thread, role = null) {
   if (!thread?.members?.add) return [];
-  const roleMemberIds = role?.members ? [...role.members.keys()] : [];
-  const memberIds = [...new Set([...groupResourceMemberIds(group), ...roleMemberIds].filter(Boolean).map(String))];
+  // SQLite is the source of truth for membership. A manually assigned role
+  // must not grant thread access and then get removed by reconciliation.
+  const memberIds = [...new Set(groupResourceMemberIds(group).filter(Boolean).map(String))];
+  if (thread.archived) return [];
   const failed = [];
   await runWithConcurrency(memberIds, 4, async userId => {
     const member = await guild.members.fetch(userId).catch(() => null);
@@ -749,8 +761,10 @@ async function restoreGroupResources(guild, sourceGroup, trigger = 'resource_del
     }
     group = await gm.updateGroup(guild.id, group.id, { ...patch, sync_state: 'ready' }, null);
     const failedThreadMembers = [];
-    const roleMemberIds = roleResult.role.members ? [...roleResult.role.members.keys()] : [];
-    const memberIds = [...new Set([...groupResourceMemberIds(group), ...roleMemberIds].filter(Boolean).map(String))];
+    // Restore only members persisted in the group record. A role can be
+    // assigned manually or be stale; using it here creates access that the
+    // reconciliation pass immediately removes again.
+    const memberIds = [...new Set(groupResourceMemberIds(group).filter(Boolean).map(String))];
     await runWithConcurrency(memberIds, 4, async userId => {
       const member = await guild.members.fetch(userId).catch(() => null);
       if (member && !member.user?.bot) await member.roles.add(roleResult.role, 'Restore managed group membership').catch(() => {});
@@ -1262,26 +1276,41 @@ async function sendGroupAdminPanel(channel, guild, groupId) {
   return channel.send({ ...groupMetadataPayload(guild, groupId), allowedMentions: { parse: [] } });
 }
 async function sendMemberControlPanels(channel, guild, { schedule = true, allowCreate = true } = {}) {
-  const groups = await gm.listGroups(guild.id);
-  const activeIds = new Set(groups.map(group => String(group.id)));
-  const botId = guild?.client?.user?.id;
-  const existingMessages = await channel?.messages?.fetch?.({ limit: 100 }).catch(() => null);
-  if (existingMessages) {
-    for (const message of existingMessages.values()) {
-      if (botId && message.author?.id !== botId) continue;
-      const match = JSON.stringify(message.components || []).match(/groups_member:info:(\d+)/);
-      if (match && !activeIds.has(match[1])) await message.delete?.('Remove stale managed group member panel').catch(() => null);
+  const key = String(channel?.id || guild?.id || 'member-groups');
+  if (memberPanelLocks.has(key)) return memberPanelLocks.get(key);
+  const work = (async () => {
+    const groups = await gm.listGroups(guild.id);
+    const activeIds = new Set(groups.map(group => String(group.id)));
+    const botId = guild?.client?.user?.id;
+    const existingMessages = await channel?.messages?.fetch?.({ limit: 100 }).catch(error => {
+      console.warn('[groups] member panel message fetch failed:', error?.message || error);
+      return null;
+    });
+    if (existingMessages) {
+      for (const message of existingMessages.values()) {
+        if (botId && message.author?.id !== botId) continue;
+        const match = JSON.stringify(message.components || []).match(/groups_member:info:(\d+)/);
+        if (match && !activeIds.has(match[1])) await message.delete?.('Remove stale managed group member panel').catch(error => console.warn('[groups] stale member panel delete failed:', error?.message || error));
+      }
     }
-  }
-  let published = 0;
-  for (let offset = 0; offset < groups.length; offset += 5) {
-    const batch = groups.slice(offset, offset + 5);
-    const results = await Promise.all(batch.map(group => sendGroupPanel(channel, guild, group.id, { allowCreate }).catch(() => null)));
-    published += results.filter(Boolean).length;
-  }
-  const overview = await sendMemberOverviewPanel(channel, guild, groups.length, { allowCreate }).catch(() => null);
-  if (schedule) scheduleMemberPanelRefresh(channel, guild);
-  return { total: groups.length, published, failed: groups.length - published, overview: Boolean(overview) };
+    let published = 0;
+    for (let offset = 0; offset < groups.length; offset += 5) {
+      const batch = groups.slice(offset, offset + 5);
+      const results = await Promise.all(batch.map(group => sendGroupPanel(channel, guild, group.id, { allowCreate }).catch(error => {
+        console.error(`[groups] member panel update failed for group ${group.id}:`, error?.message || error);
+        return null;
+      })));
+      published += results.filter(Boolean).length;
+    }
+    const overview = await sendMemberOverviewPanel(channel, guild, groups.length, { allowCreate }).catch(error => {
+      console.error('[groups] member overview panel update failed:', error?.message || error);
+      return null;
+    });
+    if (schedule) scheduleMemberPanelRefresh(channel, guild);
+    return { total: groups.length, published, failed: groups.length - published, overview: Boolean(overview) };
+  })();
+  memberPanelLocks.set(key, work);
+  try { return await work; } finally { if (memberPanelLocks.get(key) === work) memberPanelLocks.delete(key); }
 }
 function memberOverviewPayload(guild, groupCount) {
   const description = groupCount
@@ -2195,6 +2224,15 @@ async function revokeUnlinkedGroupAccess(guild, settings, group, userId) {
     try { member = await guild.members.fetch({ user: id, force: true }); }
     catch (error) { if (![10007, 10013].includes(Number(error?.code))) throw error; }
 
+    // Server administrators and the guild owner have intentional effective
+    // access to Discord resources regardless of group membership. They must
+    // not be reported as unlinked group members or have group-access cleanup
+    // applied to them merely because Discord exposes an overwrite/thread
+    // entry for them.
+    if (member?.permissions?.has?.(PermissionsBitField.Flags.Administrator) || id === String(guild.ownerId)) {
+      return { removed: false, reason: 'PRIVILEGED_MEMBER' };
+    }
+
     // Administrators may remain in private group threads, but all other unlinked
     // group access cleanup (including voice disconnection) still applies.
     const preserveThreadMembership = Boolean(member?.permissions?.has?.(PermissionsBitField.Flags.Administrator));
@@ -2396,9 +2434,13 @@ async function reconcileGroupMembershipUnlocked(guild, actorId = null) {
           for (const [userId, threadMember] of threadMembers) if (!(threadMember?.user?.bot) && !(await isBotId(userId))) actual.add(String(userId));
           for (const userId of expected) if (!(await isBotId(userId)) && !actual.has(userId)) issues.push({ groupId: group.id, groupName: group.name, type: 'member_missing_thread', userId, detail: 'عضو محفوظ في قاعدة البيانات لكنه ليس عضوًا في الثريد.' });
           const missingThreadMembers = expected.filter(userId => !actual.has(userId));
-          await runWithConcurrency(missingThreadMembers, 4, async userId => {
-            if (!(await restoreThreadMember(thread, userId))) await gm.audit(guild.id, actorId, group.id, 'group_thread_member_repair_failed', { userId }).catch(() => {});
-          });
+          if (thread.archived && missingThreadMembers.length) {
+            issues.push({ groupId: group.id, groupName: group.name, type: 'thread_archived_members_pending', detail: `الثريد مؤرشف؛ لم تتم إضافة ${missingThreadMembers.length} عضوًا ولم تُفك الأرشفة تلقائيًا.` });
+          } else {
+            await runWithConcurrency(missingThreadMembers, 4, async userId => {
+              if (!(await restoreThreadMember(thread, userId))) await gm.audit(guild.id, actorId, group.id, 'group_thread_member_repair_failed', { userId }).catch(() => {});
+            });
+          }
           for (const userId of actual) unlinkedAccessIds.add(userId);
         }
       }
@@ -2459,7 +2501,7 @@ async function cachedSettings(guildId){const hit=settingsCache.get(String(guildI
 function pruneRuntimeCaches(client) {
   const guildIds = new Set([...client.guilds.cache.keys()].map(String));
   const keepGuildKey = key => guildIds.has(String(key).split(':')[0]);
-  for (const map of [activityCache, settingsCache, reconciliationSignatures, reconciliationCursors, topPanelLocks, topPanelRefreshTimers, topPanelRefreshChannels, topPanelMessageIds, memberPanelRefreshTimers, memberPanelRefreshChannels, memberPanelMessageIds]) {
+  for (const map of [activityCache, settingsCache, reconciliationSignatures, reconciliationCursors, topPanelLocks, topPanelRefreshTimers, topPanelRefreshChannels, topPanelMessageIds, memberPanelLocks, memberPanelRefreshTimers, memberPanelRefreshChannels, memberPanelMessageIds, threadReconcileTimers]) {
     for (const key of map.keys()) if (!keepGuildKey(key)) map.delete(key);
   }
   for (const map of [voiceStarts, voiceChannels, lastMessageAt, lastSkipAuditAt]) {
@@ -2770,6 +2812,37 @@ function registerInteractionHandler(client) {
     await handleManagedResourceDelete(thread).catch(error => console.error('[groups] thread restore failed:', error?.message || error));
   });
 
+  // Thread membership and archive changes are not reflected in SQLite by
+  // Discord. Reconcile the affected group shortly after the event, rather
+  // than waiting up to five minutes for the global pass.
+  const scheduleManagedThreadReconcile = thread => {
+    const guildId = String(thread?.guild?.id || '');
+    const threadId = String(thread?.id || '');
+    if (!guildId || !threadId) return;
+    const key = `${guildId}:${threadId}`;
+    const previous = threadReconcileTimers.get(key);
+    if (previous) clearTimeout(previous);
+    const timer = setTimeout(async () => {
+      threadReconcileTimers.delete(key);
+      try {
+        const groups = await gm.listGroups(guildId, true);
+        const group = groups.find(item => String(item.thread_id || '') === threadId && item.status !== 'deleted');
+        if (!group) return;
+        await reconcileGroupMembership(thread.guild, null);
+      } catch (error) {
+        console.error('[groups] thread membership reconciliation failed:', guildId, threadId, error?.message || error);
+      }
+    }, 1500);
+    timer.unref?.();
+    threadReconcileTimers.set(key, timer);
+  };
+  client.on('threadUpdate', (oldThread, newThread) => {
+    if (oldThread?.archived === newThread?.archived && oldThread?.locked === newThread?.locked && oldThread?.name === newThread?.name) return;
+    scheduleManagedThreadReconcile(newThread);
+  });
+  client.on('threadMembersUpdate', (_addedMembers, _removedMembers, thread) => scheduleManagedThreadReconcile(thread));
+  client.on('threadMemberUpdate', (_oldMember, newMember) => scheduleManagedThreadReconcile(newMember?.thread));
+
   client.on('roleDelete', async role => {
     if (!role.guild) return;
     const groups = (await gm.listGroups(role.guild.id, true)).filter(group => group.status !== 'deleted');
@@ -3016,7 +3089,7 @@ function groupError(error) {
     INVALID_LIMIT: 'الحد الصوتي عدد صحيح من 0 إلى 99 (0 = بلا حد).',
     NOT_IN_GROUP_VOICE: 'العضو ليس في قناة هذا القروب؛ لن يتم فصله من أي قناة أخرى.',
     MISSING_PERMISSIONS: 'البوت لا يملك الصلاحيات المطلوبة في قناة القروب.',
-    GROUP_FULL: 'عدد الأعضاء يتجاوز الحد المحدد للقروبات.', ACTION_BUSY: 'يوجد إجراء جارٍ لهذا القروب، حاول مجدداً.', OWNER_ROLE_NOT_FOUND: 'رتبة مالك القروب غير موجودة؛ لم يتم نقل الملكية.', MANAGER_ROLE_NOT_FOUND: 'رتبة مسؤول القروب غير موجودة؛ لم يتم نقل الملكية.',
+    GROUP_FULL: 'عدد الأعضاء يتجاوز الحد المحدد للقروبات.', ACTION_BUSY: 'يوجد إجراء جارٍ لهذا القروب، حاول مجدداً.', MEMBER_FETCH_FAILED: 'تعذر التحقق من عضويتك مؤقتًا من Discord؛ أعد المحاولة بعد قليل.', ROLE_FETCH_FAILED: 'تعذر التحقق من رتبة القروب مؤقتًا من Discord؛ أعد المحاولة بعد قليل.', OWNER_ROLE_NOT_FOUND: 'رتبة مالك القروب غير موجودة؛ لم يتم نقل الملكية.', MANAGER_ROLE_NOT_FOUND: 'رتبة مسؤول القروب غير موجودة؛ لم يتم نقل الملكية.',
     GROUP_TEXT_PERMISSIONS_FAILED: 'تعذر ضبط صلاحيات الشات النصي؛ تأكد أن البوت يملك Manage Channels وأن القناة أو الكاتاقوري ليست محمية باستثناء يمنع التعديل.',
     GROUP_VOICE_PERMISSIONS_FAILED: 'تعذر ضبط صلاحيات قناة الفويس؛ تأكد أن البوت يملك Manage Channels وأن قناة الفويس قابلة للتعديل.',
     SHARED_GROUP_CHAT_UNAVAILABLE: 'تعذر العثور على روم groups-chat المشترك أو إنشاء الثريد داخله؛ تحقق من Manage Channels وCreate Private Threads.',
@@ -3034,14 +3107,20 @@ function groupError(error) {
 }
 async function currentManager(context, groupId, extra = false) {
   const settings = await gm.getSettings(context.guild.id);
-  const member = await context.guild.members.fetch(String(context.user?.id || context.author?.id)).catch(() => null);
+  const member = await context.guild.members.fetch(String(context.user?.id || context.author?.id)).catch(error => {
+    if (retryableDiscordError(error)) throw Object.assign(new Error('MEMBER_FETCH_FAILED'), { cause: error });
+    return null;
+  });
   const group = await gm.getGroup(context.guild.id, Number(groupId));
   if (!group || group.status !== 'active') throw new Error('GROUP_NOT_FOUND');
   if (!gm.canManageGroup(context.client, settings, group, member)) throw new Error('NO_PERMISSION');
   // System managers may manage all groups. Ordinary group owners/managers must
   // also still hold the live group role; database membership alone is stale.
   if (!gm.canManageSystem(context.client, settings, member)) {
-    const groupRole = group.role_id && (context.guild.roles.cache.get(String(group.role_id)) || await context.guild.roles.fetch(String(group.role_id)).catch(() => null));
+    const groupRole = group.role_id && (context.guild.roles.cache.get(String(group.role_id)) || await context.guild.roles.fetch(String(group.role_id)).catch(error => {
+      if (retryableDiscordError(error)) throw Object.assign(new Error('ROLE_FETCH_FAILED'), { cause: error });
+      return null;
+    }));
     if (!groupRole || !member.roles?.cache?.has(groupRole.id)) throw new Error('NO_PERMISSION');
   }
   if (extra && !settings.extraPermissions) throw new Error('EXTRA_DISABLED');
@@ -3049,7 +3128,10 @@ async function currentManager(context, groupId, extra = false) {
 }
 async function currentSystem(interaction) {
   const settings = await gm.getSettings(interaction.guild.id);
-  const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+  const member = await interaction.guild.members.fetch(interaction.user.id).catch(error => {
+    if (retryableDiscordError(error)) throw Object.assign(new Error('MEMBER_FETCH_FAILED'), { cause: error });
+    return null;
+  });
   if (!gm.canManageSystem(interaction.client, settings, member)) throw new Error('NO_PERMISSION');
   return settings;
 }

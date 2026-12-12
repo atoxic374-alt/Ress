@@ -36,6 +36,7 @@ async function syncMember(group, guild, userId, add, { ignoreMissing = false } =
     thread = guild.channels.cache.get(group.thread_id) || await guild.channels.fetch(group.thread_id).catch(() => null);
     if ((!thread?.isThread?.() || !thread.members) && (!ignoreMissing || add)) throw new Error('GROUP_THREAD_NOT_FOUND');
     if (!thread?.isThread?.() || !thread.members) thread = null;
+    if (add && thread?.archived) throw new Error('THREAD_ARCHIVED');
   }
   const wasRoleMember = Boolean(role && member.roles.cache.has(role.id));
   const wasThreadMember = Boolean(thread && await thread.members.fetch(member.id).catch(() => null));
@@ -562,7 +563,7 @@ async function handleInternalMessage(message, { prefix = ':', sendPanel = null, 
       MENTION_REQUIRED: 'اذكر عضوًا أولًا.', OWNER_ONLY: 'هذه العملية للمالك فقط.', OWNER_PROTECTED: 'لا يمكن إزالة أو منع مالك القروب.',
       MANAGER_MUST_BE_MEMBER: 'يجب أن يكون المسؤول عضوًا في القروب.', MANAGER_PROTECTED: 'لا يمكن لمدير القروب إزالة مدير آخر أو منعه؛ استخدم مسار إدارة المسؤولين بصلاحية المالك.', EXTRA_DISABLED: 'الصلاحيات الإضافية متوقفة.',
       MEMBER_NOT_FOUND: 'العضو غير موجود في السيرفر.', GROUP_ROLE_NOT_FOUND: 'رتبة القروب المرتبطة غير موجودة.',
-      GROUP_THREAD_NOT_FOUND: 'ثريد القروب المرتبط غير موجود.', USER_BLOCKED: 'هذا العضو ممنوع من القروب.',
+      GROUP_THREAD_NOT_FOUND: 'ثريد القروب المرتبط غير موجود.', THREAD_ARCHIVED: 'ثريد القروب مؤرشف؛ افتحه من Discord قبل إضافة عضو جديد.', USER_BLOCKED: 'هذا العضو ممنوع من القروب.',
       USER_ALREADY_IN_GROUP: 'تعذر إضافة العضو إلى القروب.', USER_ALREADY_MANAGER: 'لا يمكن تعيين العضو مسؤولًا في أكثر من قروب.', GROUP_FULL: 'وصل القروب إلى الحد الأقصى للأعضاء.',
       BOT_NOT_ALLOWED: 'لا يمكن إضافة بوت كعضو في القروب.', TARGET_PROTECTED: 'لا يمكن معاقبة مالك القروب أو مسؤوليه أو مديري النظام.',
       TARGET_NOT_IN_GROUP: 'يمكن معاقبة أعضاء القروب فقط.', MISSING_MODERATE_MEMBERS: 'البوت لا يملك صلاحية Moderate Members.',

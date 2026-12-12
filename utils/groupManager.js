@@ -342,7 +342,14 @@ function isBotOwner(client, member) {
   return Boolean(ownerRoles.size && hasCachedRole(member, role => ownerRoles.has(String(role.id))));
 }
 function isSystemManager(settings, member) { if (!member) return false; return settings.systemUsers.includes(String(member.id)) || hasCachedRole(member, role => settings.systemRoles.includes(String(role.id))); }
-function canManageGroupAdmin(client, settings, member) { return isBotOwner(client, member) || isSystemManager(settings, member); }
+// The guild owner is the authority for that guild's group system. Keep bot
+// owners and configured system managers supported, but do not make the guild
+// owner depend on being manually added to systemUsers/systemRoles.
+function canManageGroupAdmin(client, settings, member) {
+  return Boolean(member && (String(member.id) === String(member.guild?.ownerId)
+    || isBotOwner(client, member)
+    || isSystemManager(settings, member)));
+}
 function canManageSystem(client, settings, member) { return isOwner(client, member) || isSystemManager(settings, member); }
 function canManageGroup(client, settings, group, member) { if (!member || !group) return false; return canManageSystem(client, settings, member) || String(group.owner_id) === String(member.id) || group.managerIds.includes(String(member.id)); }
 function channelBelongs(group, channelId) { return [group.text_channel_id, group.thread_id, group.voice_channel_id].filter(Boolean).includes(String(channelId)); }
