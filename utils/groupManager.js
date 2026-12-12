@@ -255,7 +255,7 @@ const GROUP_EVENT_VIEWS = Object.freeze({
   member_block: ['MEMBER BLOCKED', 'تم منع عضو من القروب.'], member_unblock: ['MEMBER UNBLOCKED', 'تم السماح لعضو بالعودة.'], owner_transferred: ['OWNER TRANSFERRED', 'تم نقل ملكية القروب.'], owner_left: ['OWNER LEFT', 'غادر مالك القروب ويحتاج القروب للمعالجة.']
 });
 const GROUP_EVENT_FIELDS = Object.freeze({
-  groupId: 'القروب', groupName: 'اسم القروب', name: 'الاسم', ownerId: 'المالك', userId: 'العضو', from: 'من', to: 'إلى',
+  groupId: 'القروب', groupName: 'اسم القروب', issueSummary: 'ملخص المشاكل', name: 'الاسم', ownerId: 'المالك', userId: 'العضو', from: 'من', to: 'إلى',
   field: 'الحقل', value: 'القيمة', metric: 'المقياس', threshold: 'الحد', points: 'النقاط', enabled: 'الحالة', reason: 'السبب',
   scope: 'النطاق', channelId: 'القناة', roleId: 'الرتبة', issueCount: 'عدد المشاكل', resolved: 'تم الحل', status: 'الحالة',
   code: 'النتيجة', ok: 'نجح', members: 'الأعضاء', type: 'النوع', detail: 'التفاصيل', issues: 'المشاكل'
@@ -275,6 +275,16 @@ function groupLogFieldLines(key, value) {
     return Object.entries(issue).slice(0, 4).map(([childKey, childValue]) => `**${GROUP_EVENT_FIELDS[childKey] || childKey} :** ${groupLogValue(childKey, childValue)}`);
   });
 }
+function groupIssueSummary(issues) {
+  if (!Array.isArray(issues) || !issues.length) return 'لا توجد تفاصيل إضافية.';
+  const counts = new Map();
+  for (const issue of issues) {
+    const rawType = typeof issue === 'object' && issue ? issue.type : String(issue);
+    const label = GROUP_LOG_TRANSLATIONS[String(rawType)] || String(rawType || 'غير معروف');
+    counts.set(label, Number(counts.get(label) || 0) + 1);
+  }
+  return [...counts.entries()].slice(0, 6).map(([label, count]) => `${label}: ${count}`).join(' • ').slice(0, 900);
+}
 function groupLogValue(key, value, depth = 0) {
   if (value == null || value === '') return '—';
   if (typeof value === 'boolean') return value ? 'نعم' : 'لا';
@@ -284,7 +294,9 @@ function groupLogValue(key, value, depth = 0) {
   }
   const rawValue = String(value);
   const stringValue = GROUP_LOG_TRANSLATIONS[rawValue] || rawValue.slice(0, 300);
-  if (/^(userId|ownerId|from|to)$/.test(key) && /^\d{16,20}$/.test(stringValue)) return `<@${stringValue}>`;
+  // Logs must never ping users. Keep identifiers readable for diagnostics
+  // without turning them into Discord mentions.
+  if (/^(userId|ownerId|from|to)$/.test(key) && /^\d{16,20}$/.test(stringValue)) return `\`${stringValue}\``;
   if (key === 'groupId') return `\`#${stringValue}\``;
   if (key === 'enabled' || key === 'resolved' || key === 'ok') return ['1', 'true', 'yes'].includes(stringValue.toLowerCase()) ? 'نعم' : 'لا';
   return stringValue;
@@ -304,11 +316,16 @@ async function logGroupEvent(guild, event, details = {}, actorId = null) {
       const groupName = group?.name || logDetails.groupName || logDetails.name;
       if (groupName) { logDetails.groupName = String(groupName).slice(0, 100); delete logDetails.groupId; }
     }
+    const compactMembership = String(event) === 'update' && String(logDetails.reason) === 'membership_reconciliation_drift';
+    if (Array.isArray(logDetails.issues)) {
+      logDetails.issueSummary = groupIssueSummary(logDetails.issues);
+      delete logDetails.issues;
+    }
+    if (compactMembership) delete logDetails.reason;
     const [title, description] = groupEventView(event, logDetails);
     const fields = Object.entries(logDetails).filter(([, value]) => value !== undefined && value !== null).slice(0, 12);
-    const actor = actorId ? `<@${String(actorId).replace(/[^0-9]/g, '')}>` : 'النظام';
-    const compactMembership = String(event) === 'update' && String(logDetails.reason) === 'membership_reconciliation_drift';
-    const visibleFields = compactMembership ? fields.filter(([key]) => key !== 'reason') : fields;
+    const actor = actorId ? `ID: \`${String(actorId).replace(/[^0-9]/g, '')}\`` : 'النظام';
+    const visibleFields = fields;
     const fieldLines = visibleFields.flatMap(([key, value]) => groupLogFieldLines(key, value));
     const fieldText = fieldLines.length
       ? fieldLines.join('\n')
@@ -321,7 +338,7 @@ async function logGroupEvent(guild, event, details = {}, actorId = null) {
     if (icon) container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(header).setThumbnailAccessory(new ThumbnailBuilder().setURL(icon)));
     else header.forEach(text => container.addTextDisplayComponents(text));
     container.addTextDisplayComponents(body, footer);
-    return await channel.send({ components: [container], flags: MessageFlags.IsComponentsV2 });
+    return await channel.send({ components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } });
   } catch {
     return null;
   }
