@@ -291,18 +291,21 @@ module.exports = {
             let candidate = null;
             let candidateId = null;
 
-            // message command - استخراج المرشح من محتوى الرسالة
+            // يقبل منشن العضو (<@id> أو <@!id>) أو كتابة الـ ID مباشرة.
             const messageContent = interaction.message?.content || '';
-            const mentionMatch = messageContent.match(/<@!?(\d+)>/);
+            const candidateInput = messageContent.trim();
+            const mentionMatch = candidateInput.match(/<@!?(\d+)>/);
+            const idMatch = candidateInput.match(/(?:^|\s)(\d{17,20})(?=\s|$)/);
+            const parsedCandidateId = mentionMatch?.[1] || idMatch?.[1];
 
-            if (!mentionMatch) {
+            if (!parsedCandidateId) {
                 await interaction.reply({
-                    content: '** ادارة @العضو**'
+                    content: '**طريقة الاستخدام: `ادارة @العضو` أو `ادارة ID_العضو`**'
                 });
                 return;
             }
 
-            candidateId = mentionMatch[1];
+            candidateId = parsedCandidateId;
             candidate = await interaction.guild.members.fetch(candidateId).catch(() => null);
 
             if (!candidate) {
