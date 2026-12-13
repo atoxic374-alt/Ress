@@ -179,6 +179,46 @@ function countPendingApplicationsByAdmin(adminId, settings) {
     return Object.values(settings.pendingApplications).filter(app => app.requesterId === adminId).length;
 }
 
+// احذف السجل فقط عند تأكد Discord أن القناة أو الرسالة لم تعد موجودة.
+// أخطاء الشبكة والصلاحيات لا تعني أن الطلب محذوف، لذلك نُبقي السجل عندها.
+async function removeDeletedApplicationMessages(guild, settings) {
+    if (!settings.pendingApplications || typeof settings.pendingApplications !== 'object') {
+        settings.pendingApplications = {};
+        return false;
+    }
+
+    let changed = false;
+    for (const [applicationId, application] of Object.entries(settings.pendingApplications)) {
+        if (application?.guildId && application.guildId !== guild.id) continue;
+        if (!application?.channelId || !application?.messageId) continue;
+
+        let channel;
+        try {
+            channel = await guild.channels.fetch(application.channelId);
+        } catch (error) {
+            if (error?.code === 10003) {
+                delete settings.pendingApplications[applicationId];
+                changed = true;
+            }
+            continue;
+        }
+
+        if (!channel?.isTextBased?.() || !channel.messages?.fetch) continue;
+
+        try {
+            await channel.messages.fetch(application.messageId);
+        } catch (error) {
+            if (error?.code === 10008) {
+                delete settings.pendingApplications[applicationId];
+                changed = true;
+            }
+        }
+    }
+
+    if (changed) saveAdminApplicationSettings(settings);
+    return changed;
+}
+
 // تنسيق الوقت المتبقي
 function formatTimeLeft(milliseconds) {
     const hours = Math.floor(milliseconds / (1000 * 60 * 60));
@@ -208,6 +248,10 @@ module.exports = {
 
             // تحميل الإعدادات
             const settings = loadAdminApplicationSettings();
+            settings.settings ||= {};
+            settings.pendingApplications ||= {};
+            settings.rejectedCooldowns ||= {};
+            await removeDeletedApplicationMessages(interaction.guild, settings);
 
             // التحقق من إعداد النظام
             if (!settings.settings.applicationChannel) {
@@ -405,6 +449,7 @@ module.exports = {
                 // حفظ الطلب في البيانات فقط بعد نجاح الإرسال
                 settings.pendingApplications[applicationId] = {
                     candidateId: candidateId,
+                    guildId: interaction.guild.id,
                     candidateMention: `<@${candidateId}>`,
                     requesterId: interaction.user.id,
                     requesterMention: `<@${interaction.user.id}>`,
