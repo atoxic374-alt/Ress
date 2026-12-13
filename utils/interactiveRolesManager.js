@@ -582,6 +582,20 @@ async function handleInteraction(interaction) {
     const appSystem = settings.settings?.applicationSystem || {};
     const isNewSystemEnabled = Boolean(appSystem.enabled);
 
+    if (customId.startsWith('int_new_') && !isNewSystemEnabled) {
+        return interaction.reply({ content: '**نظام التقديم معطل حالياً؛ هذا الإجراء لم يعد فعالاً.**', ephemeral: true }).catch(() => {});
+    }
+
+    const isNewApplicationPanelAction = customId === 'int_new_show_conditions'
+        || customId === 'int_new_apply_menu'
+        || customId.startsWith('int_new_apply_role_');
+    if (isNewApplicationPanelAction && !appSystem.requestsChannelId) {
+        return interaction.reply({ content: '**لم يتم تحديد روم الطلبات الحالي بعد.**', ephemeral: true }).catch(() => {});
+    }
+    if (isNewApplicationPanelAction && interaction.channelId !== appSystem.requestsChannelId) {
+        return interaction.reply({ content: '**هذه اللوحة قديمة. استخدم اللوحة الموجودة في روم الطلبات الحالي.**', ephemeral: true }).catch(() => {});
+    }
+
     if (isNewSystemEnabled && customId === 'int_new_show_conditions') {
         const conditions = appSystem.roleConditions || {};
         const roleIds = settings.settings.interactiveRoles || [];

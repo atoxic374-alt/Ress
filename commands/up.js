@@ -22,7 +22,6 @@ let lastCacheUpdate = 0;
 const activeOperations = new Set(); // تتبع المسؤولين النشطين
 const lockedMembers = new Set();    // تتبع الأعضاء الجاري ترقيتهم/تنزيلهم لمنع التداخل
 const recentPromotions = new Map();
-const QUICK_LOG_REUSE_WINDOW_MS = 30 * 60 * 1000;
 
 // دالة تحويل الملي ثانية إلى تنسيق مقروء
 function formatTime(ms) {
@@ -318,33 +317,47 @@ module.exports = {
                 if (settings.logChannel && hasPromotionDetails) {
                     const logChannel = await client.channels.fetch(settings.logChannel).catch(() => null);
                     if (logChannel) {
-                        const logPayload = quickPromotionLogPayload({
+                        let savedLog = settings.quickLogMessageId
+                            ? await logChannel.messages.fetch(settings.quickLogMessageId).catch(() => null)
+                            : null;
+                        const legacyHistory = !settings.quickLogHistory && savedLog && settings.quickLogChannelId === logChannel.id
+                            ? savedLog.components?.flatMap(container => container.components || [])
+                                .filter(component => component.type === 10 && component.content)
+                                .map(component => component.content)
+                                .slice(1, -1)
+                                .join('\n\n')
+                            : '';
+                        const { historyText, pages } = quickPromotionLogPayload({
                             action: selectedAction,
                             levels: selectedLevels,
                             author: message.author,
                             details: promotionDetails,
                             guild: message.guild,
-                            client
+                            client,
+                            previousHistory: settings.quickLogHistory || legacyHistory || ''
                         });
 
-                        // Use only the stored quick-log ID so this never edits promote's main log.
-                        let previousLog = settings.quickLogMessageId
-                            ? await logChannel.messages.fetch(settings.quickLogMessageId).catch(() => null)
-                            : null;
-                        let savedLog = null;
-                        const lastLogActivity = previousLog
-                            ? Math.max(previousLog.createdTimestamp || 0, previousLog.editedTimestamp || 0)
-                            : 0;
-                        const canReusePreviousLog = lastLogActivity > 0 && Date.now() - lastLogActivity <= QUICK_LOG_REUSE_WINDOW_MS;
-                        if (previousLog && canReusePreviousLog) {
-                            savedLog = await previousLog.edit(logPayload).catch(() => null);
+                        // أبقِ سجل up في الرسالة نفسها، وأضف تفاصيل العملية الجديدة إلى محتواها.
+                        let lastSavedLog = null;
+                        if (savedLog && settings.quickLogChannelId === logChannel.id) {
+                            lastSavedLog = await savedLog.edit(pages[0]).catch(() => null);
+                        } else {
+                            savedLog = null;
                         }
-                        if (!savedLog) savedLog = await logChannel.send(logPayload).catch(() => null);
-                        if (savedLog) {
+                        const pagesToSend = lastSavedLog ? pages.slice(1) : pages;
+                        for (const page of pagesToSend) {
+                            lastSavedLog = await logChannel.send(page).catch(error => {
+                                console.error('فشل إرسال سجل الترقية السريعة:', error);
+                                return null;
+                            });
+                            if (!lastSavedLog) break;
+                        }
+                        if (lastSavedLog) {
                             await promoteManager.updateSettings({
                                 ...settings,
-                                quickLogMessageId: savedLog.id,
-                                quickLogChannelId: logChannel.id
+                                quickLogMessageId: lastSavedLog.id,
+                                quickLogChannelId: logChannel.id,
+                                quickLogHistory: historyText
                             }).catch(() => {});
                         }
                     }

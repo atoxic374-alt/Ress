@@ -1943,7 +1943,18 @@ async function performResponsibilityRoleReconciliation(client) {
     }
     await syncResponsibilitySourceMirrors(responsibilities, previousGlobal, databaseSnapshot, sourceName);
 
+    const configuredResponsibilityRoleIds = new Set(
+        Object.values(responsibilities || {}).flatMap(config =>
+            getResponsibilityRoleIds(config).map(String)
+        )
+    );
+
     for (const guild of client.guilds.cache.values()) {
+        // Discord role IDs are globally unique snowflakes. If this server has
+        // none of the configured responsibility roles, there is nothing to reconcile.
+        const hasConfiguredResponsibilityRole = [...configuredResponsibilityRoleIds]
+            .some(roleId => guild.roles.cache.has(roleId));
+        if (!hasConfiguredResponsibilityRole) continue;
         if (responsibilityRoleSyncSuspendedGuilds.has(guild.id)) {
             console.log(`[RESP-RECONCILE] تخطي ${guild.name} مؤقتًا أثناء عملية Clean resp.`);
             continue;
@@ -1951,13 +1962,11 @@ async function performResponsibilityRoleReconciliation(client) {
         let added = 0;
         let removed = 0;
         let failures = 0;
-        let memberSnapshot = null;
-        try {
-            memberSnapshot = await guild.members.fetch();
-        } catch (error) {
-            console.warn(`[RESP-RECONCILE] تعذر جلب كل أعضاء ${guild.name}؛ سيستخدم الفحص الأعضاء المحمّلين: ${error?.message || error}`);
-            memberSnapshot = guild.members.cache;
-        }
+        // لا تجلب قائمة أعضاء السيرفر كاملة في كل مصالحة؛ هذا مكلف جدًا في
+        // السيرفرات الكبيرة. نعتمد على الأعضاء الموجودين في الكاش، ونجلب فقط
+        // الأعضاء المستحقين لرول مسؤولية عند الحاجة أدناه.
+        const memberSnapshot = guild.members.cache;
+        const memberLookup = new Map(memberSnapshot);
 
         const desiredByRole = await buildDesiredRoleAssignments(responsibilities, guild);
         const botMember = guild.members.me || await guild.members.fetchMe().catch(() => null);
@@ -1982,9 +1991,11 @@ async function performResponsibilityRoleReconciliation(client) {
             const candidateIds = new Set([...actualUserIds, ...allowedUserIds]);
             for (const userId of candidateIds) {
                 if (responsibilityRoleSyncSuspendedGuilds.has(guild.id)) break;
-                const member = memberSnapshot?.get?.(userId)
-                    || guild.members.cache.get(userId)
-                    || (allowedUserIds.has(userId) ? await guild.members.fetch(userId).catch(() => null) : null);
+                let member = memberLookup.get(userId) || guild.members.cache.get(userId) || null;
+                if (!member && allowedUserIds.has(userId)) {
+                    member = await guild.members.fetch(userId).catch(() => null);
+                    if (member) memberLookup.set(userId, member);
+                }
                 if (!member) {
                     if (allowedUserIds.has(userId)) {
                         failures++;
@@ -2058,9 +2069,11 @@ function scheduleResponsibilityRoleSync(client, reason = 'responsibility update'
 
 client.on('responsibilityUpdate', () => scheduleResponsibilityRoleSync(client));
 client.on('guildCreate', () => scheduleResponsibilityRoleSync(client, 'new guild'));
+// Full safety audit is a daily fallback. Normal changes trigger a debounced
+// reconciliation through responsibilityUpdate instead of scanning all guilds every 15 minutes.
 const responsibilityRoleAuditInterval = setInterval(() => {
     syncAllResponsibilityRoles(client).catch(error => console.error('[RESP-RECONCILE] فشل الفحص الدوري:', error));
-}, 15 * 60 * 1000);
+}, 24 * 60 * 60 * 1000);
 responsibilityRoleAuditInterval.unref?.();
 global.waitForResponsibilityRoleSyncIdle = async () => {
     while (responsibilityRoleSyncRunning) {
@@ -3326,8 +3339,10 @@ client.on('messageCreate', async message => {
           : findActiveShortcutRequest(message.guild.id, matchedResponsibility, timestamp);
         if (activeRequest) {
           const channelMention = ` <#${activeRequest.channelId}>`;
+          // Bind this retry button to the user who received the duplicate notice,
+          // not to the requester who created the already-open request.
           const retryButton = new ButtonBuilder()
-            .setCustomId(`shortcut_retry_${activeRequest.requestToken}`)
+            .setCustomId(`shortcut_retry_${activeRequest.requestToken}_${message.author.id}`)
             .setEmoji('<:emoji_3:1484364952780144710>')
             .setStyle(ButtonStyle.Success);
           const retryRow = new ActionRowBuilder().addComponents(retryButton);
@@ -4819,6 +4834,17 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
             await setactiveCommand.handleSetActiveInteraction(interaction);
         } catch (e) {
             console.error('Error in setactiveCommand:', e);
+            if (interaction.customId?.startsWith('setactive_')) {
+                const errorReply = {
+                    content: `**تعذر إكمال إعداد setactive:** \`${String(e?.message || e).slice(0, 300)}\``,
+                    ephemeral: true
+                };
+                if (interaction.replied || interaction.deferred) {
+                    await interaction.followUp(errorReply).catch(() => {});
+                } else if (interaction.isRepliable?.()) {
+                    await interaction.reply(errorReply).catch(() => {});
+                }
+            }
         }
     }
     
@@ -5692,12 +5718,19 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
     }
 
     // زر إعادة الاختصار الموجود في رسالة "يوجد مشكلة بالفعل مفتوحه".
-    // يسمح لصاحب الطلب فقط بفتح طلب جديد لمشكلة مختلفة، دون كتابة الاختصار
-    // يدويًا، مع تجاوز كولداون الطلب السابق لهذه الضغطة فقط.
+    // يسمح فقط لمستلم التنبيه بفتح طلبه الجديد؛ أما الأزرار القديمة فتظل
+    // مرتبطة بصاحب الطلب الموجود في بياناتها.
     if (interaction.isButton() && interaction.customId.startsWith('shortcut_retry_')) {
-      const requestToken = interaction.customId.slice('shortcut_retry_'.length);
+      const retryId = interaction.customId.slice('shortcut_retry_'.length);
+      const match = retryId.match(/^([a-f0-9]+)(?:_(\d+))?$/i);
+      if (!match) {
+        await interaction.reply({ content: '**انتهت صلاحية هذا الزر. يرجى استخدام الاختصار مرة أخرى.**', flags: 64 }).catch(() => {});
+        return;
+      }
+      const [, requestToken, retryOwnerId] = match;
       const requestData = client.shortcutRequests?.get(requestToken);
-      if (!requestData || interaction.user.id !== requestData.requesterId) {
+      const allowedUserId = retryOwnerId || requestData?.requesterId;
+      if (!requestData || String(interaction.user.id) !== String(allowedUserId)) {
         await interaction.reply({ content: '**هذا الزر مخصص فقط للشخص الذي استخدم الاختصار.**', flags: 64 }).catch(() => {});
         return;
       }
@@ -5708,7 +5741,10 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         await interaction.reply({ content: '**اختصار هذه المسؤولية غير مضبوط حاليًا.**', flags: 64 }).catch(() => {});
         return;
       }
-      await interaction.deferUpdate().catch(() => {});
+      const disabledRows = interaction.message.components.map(row => new ActionRowBuilder().addComponents(
+        row.components.map(component => ButtonBuilder.from(component).setDisabled(true))
+      ));
+      await interaction.update({ components: disabledRows }).catch(() => {});
       const usageKey = getShortcutUsageKey(interaction.guild.id, interaction.user.id, requestData.responsibilityName);
       shortcutBypassKeys.add(usageKey);
       const syntheticMessage = {

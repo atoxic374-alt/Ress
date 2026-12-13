@@ -11,21 +11,23 @@ const interactiveRolesPath = path.join(__dirname, '..', 'data', 'interactiveRole
 const assetsDir = path.join(__dirname, '..', 'data', 'interactiveRoleAssets');
 
 function ensureApplicationSystem(settings) {
-    if (!settings.applicationSystem || typeof settings.applicationSystem !== 'object') {
+    if (!settings.applicationSystem || typeof settings.applicationSystem !== 'object' || Array.isArray(settings.applicationSystem)) {
         settings.applicationSystem = {};
     }
 
-    settings.applicationSystem.enabled = Boolean(settings.applicationSystem.enabled);
-    settings.applicationSystem.requestsChannelId = settings.applicationSystem.requestsChannelId || null;
-    settings.applicationSystem.managersChannelId = settings.applicationSystem.managersChannelId || null;
-    settings.applicationSystem.panelImagePath = settings.applicationSystem.panelImagePath || null;
-    settings.applicationSystem.managersImagePath = settings.applicationSystem.managersImagePath || null;
+    settings.applicationSystem.enabled = settings.applicationSystem.enabled === true || settings.applicationSystem.enabled === 'true';
+    settings.applicationSystem.requestsChannelId = typeof settings.applicationSystem.requestsChannelId === 'string' ? settings.applicationSystem.requestsChannelId : null;
+    settings.applicationSystem.managersChannelId = typeof settings.applicationSystem.managersChannelId === 'string' ? settings.applicationSystem.managersChannelId : null;
+    settings.applicationSystem.panelImagePath = typeof settings.applicationSystem.panelImagePath === 'string' ? settings.applicationSystem.panelImagePath : null;
+    settings.applicationSystem.managersImagePath = typeof settings.applicationSystem.managersImagePath === 'string' ? settings.applicationSystem.managersImagePath : null;
     settings.applicationSystem.displayType = ['buttons', 'menu'].includes(settings.applicationSystem.displayType)
         ? settings.applicationSystem.displayType
         : 'buttons';
     settings.applicationSystem.defaultButtonEmoji = settings.applicationSystem.defaultButtonEmoji || null;
     settings.applicationSystem.defaultMenuEmoji = settings.applicationSystem.defaultMenuEmoji || null;
-    settings.applicationSystem.roleConditions = settings.applicationSystem.roleConditions || {};
+    if (!settings.applicationSystem.roleConditions || typeof settings.applicationSystem.roleConditions !== 'object' || Array.isArray(settings.applicationSystem.roleConditions)) {
+        settings.applicationSystem.roleConditions = {};
+    }
     settings.applicationSystem.panelMessageId = settings.applicationSystem.panelMessageId || null;
     settings.applicationSystem.orderMessageId = settings.applicationSystem.orderMessageId || null;
     settings.applicationSystem.rulesText = typeof settings.applicationSystem.rulesText === 'string' ? settings.applicationSystem.rulesText : '';
@@ -35,16 +37,19 @@ function loadSettings() {
     try {
         if (fs.existsSync(interactiveRolesPath)) {
             const data = JSON.parse(fs.readFileSync(interactiveRolesPath, 'utf8'));
-            if (!data.settings) {
+            if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('ملف إعدادات الرولات ليس كائناً صالحاً.');
+            if (!data.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) {
                 data.settings = { approvers: [], interactiveRoles: [], requestChannel: null, exceptions: [] };
             }
+            if (!Array.isArray(data.settings.approvers)) data.settings.approvers = [];
+            if (!Array.isArray(data.settings.interactiveRoles)) data.settings.interactiveRoles = [];
             if (!Array.isArray(data.settings.exceptions)) {
                 data.settings.exceptions = [];
             }
             ensureApplicationSystem(data.settings);
-            if (!data.pendingRequests || typeof data.pendingRequests !== 'object') data.pendingRequests = {};
-            if (!data.cooldowns || typeof data.cooldowns !== 'object') data.cooldowns = {};
-            if (!data.newPendingRequests || typeof data.newPendingRequests !== 'object') data.newPendingRequests = {};
+            if (!data.pendingRequests || typeof data.pendingRequests !== 'object' || Array.isArray(data.pendingRequests)) data.pendingRequests = {};
+            if (!data.cooldowns || typeof data.cooldowns !== 'object' || Array.isArray(data.cooldowns)) data.cooldowns = {};
+            if (!data.newPendingRequests || typeof data.newPendingRequests !== 'object' || Array.isArray(data.newPendingRequests)) data.newPendingRequests = {};
             return data;
         }
     } catch (error) {
@@ -63,16 +68,49 @@ function loadSettings() {
 }
 
 function saveSettings(data) {
+    const temporaryPath = `${interactiveRolesPath}.${process.pid}.tmp`;
     try {
-        fs.writeFileSync(interactiveRolesPath, JSON.stringify(data, null, 2));
+        fs.mkdirSync(path.dirname(interactiveRolesPath), { recursive: true });
+        fs.writeFileSync(temporaryPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+        fs.renameSync(temporaryPath, interactiveRolesPath);
         return true;
     } catch (error) {
+        try { if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath); } catch (_) {}
         console.error('Error saving interactive roles settings:', error);
-        return false;
+        throw new Error(`تعذر حفظ إعدادات الرولات التفاعلية: ${error.message}`);
     }
 }
 
+function savePanelState(settings) {
+    const latestSettings = loadSettings();
+    const latestApp = latestSettings.settings.applicationSystem;
+    const currentApp = settings.settings.applicationSystem;
+    if (latestApp.requestsChannelId !== currentApp.requestsChannelId) {
+        throw new Error('تغير روم الطلبات أثناء الإرسال؛ أُوقف حفظ معرّفات الرسائل القديمة.');
+    }
+    latestApp.orderMessageId = currentApp.orderMessageId || latestApp.orderMessageId;
+    latestApp.panelMessageId = currentApp.panelMessageId || latestApp.panelMessageId;
+    if (currentApp.panelImagePath) latestApp.panelImagePath = currentApp.panelImagePath;
+    saveSettings(latestSettings);
+}
+
+function describeDeliveryError(error) {
+    const details = [];
+    const seen = new Set();
+    const visit = (current, depth = 0) => {
+        if (!current || depth > 5 || seen.has(current)) return;
+        seen.add(current);
+        if (current.message) details.push(String(current.message));
+        if (current.code && !current.message?.includes(String(current.code))) details.push(`Discord code ${current.code}`);
+        if (Array.isArray(current.errors)) current.errors.forEach((nested) => visit(nested, depth + 1));
+        if (current.cause) visit(current.cause, depth + 1);
+    };
+    visit(error);
+    return [...new Set(details)].join(' | ').slice(0, 900) || 'خطأ غير معروف';
+}
+
 function hasPermission(member) {
+    if (!member?.guild || !member.id) return false;
     const isGuildOwner = member.guild.ownerId === member.id;
     const botConfigPath = getBotConfigPath();
     let BOT_OWNERS = global.BOT_OWNERS || [];
@@ -84,6 +122,7 @@ function hasPermission(member) {
             }
         } catch (e) {}
     }
+    if (!Array.isArray(BOT_OWNERS)) BOT_OWNERS = [];
     return isGuildOwner || BOT_OWNERS.includes(member.id);
 }
 
@@ -121,6 +160,7 @@ function getPersistentMenuRows(settings) {
 
 function formatConditionsMap(conditions, guild) {
     const lines = Object.entries(conditions || {}).map(([roleId, cond]) => {
+        cond = cond && typeof cond === 'object' ? cond : {};
         const role = guild.roles.cache.get(roleId);
         const name = role ? role.name : roleId;
         const msg = Number(cond.messagesRequired || 0);
@@ -128,7 +168,30 @@ function formatConditionsMap(conditions, guild) {
         const age = Number(cond.accountAgeDays || 0);
         return `**${name}**\nالرسائل: **${msg}** | الساعات: **${hours}** | عمر الحساب: **${age > 0 ? `${age} يوم` : 'غير مطلوب'}**`;
     });
-    return lines.length ? lines.slice(0, 8).join('\n\n') : '**لا توجد شروط محفوظة**';
+    if (!lines.length) return '**لا توجد شروط محفوظة**';
+    const formatted = lines.slice(0, 8).join('\n\n');
+    return formatted.length > 1024 ? `${formatted.slice(0, 1021)}...` : formatted;
+}
+
+function normalizeComponentEmoji(value) {
+    if (!value) return null;
+    if (typeof value === 'object' && !Array.isArray(value)) {
+        return {
+            ...(value.id ? { id: String(value.id) } : {}),
+            ...(value.name ? { name: String(value.name) } : {}),
+            ...(value.animated === true ? { animated: true } : {})
+        };
+    }
+    const text = String(value).trim();
+    const customEmoji = text.match(/^<(a?):([^:>]+):(\d+)>$/);
+    if (customEmoji) {
+        return {
+            id: customEmoji[3],
+            name: customEmoji[2],
+            ...(customEmoji[1] ? { animated: true } : {})
+        };
+    }
+    return text ? { name: text } : null;
 }
 
 function buildRolesOrderEmbed(guild, settings) {
@@ -159,8 +222,13 @@ function buildPanelComponents(guild, settings) {
     const roles = (settings.settings.interactiveRoles || []).filter((id) => guild.roles.cache.has(id));
     const app = settings.settings.applicationSystem;
     const rows = [];
+    const conditionsButton = () => new ButtonBuilder()
+        .setCustomId('int_new_show_conditions')
+        .setLabel('الشروط لكل رول')
+        .setEmoji(normalizeComponentEmoji('<:emoji_33:1465383582292771025>'))
+        .setStyle(ButtonStyle.Secondary);
 
-    if (app.displayType === 'menu') {
+    if (app.displayType === 'menu' && roles.length > 0) {
         const menu = new StringSelectMenuBuilder()
             .setCustomId('int_new_apply_menu')
             .setPlaceholder('اختر الرول المطلوب')
@@ -169,36 +237,43 @@ function buildPanelComponents(guild, settings) {
             .addOptions(roles.slice(0, 25).map((roleId) => {
                 const role = guild.roles.cache.get(roleId);
                 const option = { label: (role?.name || roleId).slice(0, 100), value: roleId };
-                if (app.defaultMenuEmoji) option.emoji = app.defaultMenuEmoji;
+                const emoji = normalizeComponentEmoji(app.defaultMenuEmoji);
+                if (emoji) option.emoji = emoji;
                 return option;
             }));
         rows.push(new ActionRowBuilder().addComponents(menu));
-    } else {
+    } else if (app.displayType === 'buttons' && roles.length > 0) {
         const chunks = [];
-        for (let i = 0; i < roles.length; i += 5) chunks.push(roles.slice(i, i + 5));
-        for (const chunk of chunks.slice(0, 5)) {
+        const visibleRoles = roles.slice(0, 24); // 25 component slots total; reserve one for the conditions button.
+        for (let i = 0; i < visibleRoles.length; i += 5) chunks.push(visibleRoles.slice(i, i + 5));
+        for (const chunk of chunks) {
             const row = new ActionRowBuilder();
             for (const roleId of chunk) {
                 const button = new ButtonBuilder()
                     .setCustomId(`int_new_apply_role_${roleId}`)
                     .setLabel((guild.roles.cache.get(roleId)?.name || roleId).slice(0, 80))
                     .setStyle(ButtonStyle.Secondary);
-                if (app.defaultButtonEmoji) button.setEmoji(app.defaultButtonEmoji);
+                const emoji = normalizeComponentEmoji(app.defaultButtonEmoji);
+                if (emoji) button.setEmoji(emoji);
                 row.addComponents(button);
             }
             rows.push(row);
         }
-    }
-
-    rows.push(
-        new ActionRowBuilder().addComponents(
+        if (rows[rows.length - 1].components.length < 5) {
+            rows[rows.length - 1].addComponents(conditionsButton());
+        } else {
+            rows.push(new ActionRowBuilder().addComponents(conditionsButton()));
+        }
+    } else {
+        rows.push(new ActionRowBuilder().addComponents(
             new ButtonBuilder()
-                .setCustomId('int_new_show_conditions')
-                .setLabel('الشروط لكل رول')
-            .setEmoji('<:emoji_33:1465383582292771025>')
+                .setCustomId('int_new_apply_no_roles')
+                .setLabel('لا توجد رولات تفاعلية محددة')
                 .setStyle(ButtonStyle.Secondary)
-        )
-    );
+                .setDisabled(true)
+        ));
+        rows.push(new ActionRowBuilder().addComponents(conditionsButton()));
+    }
 
     return rows;
 }
@@ -212,24 +287,33 @@ async function awaitImageAndSave(channel, userId, guildId, namePrefix) {
     });
     prompt.delete().catch(() => {});
 
-    if (!collected.size) return null;
+    if (!collected.size) return { ok: false, reason: 'timeout' };
 
     const msg = collected.first();
     const attachment = msg.attachments.first();
-    if (!attachment?.url) return null;
+    if (!attachment?.url) return { ok: false, reason: 'invalid', error: 'لم يعثر البوت على ملف مرفق.' };
 
     try {
         const parsed = new URL(attachment.url);
-        if (!['https:', 'http:'].includes(parsed.protocol)) return null;
+        if (parsed.protocol !== 'https:') return { ok: false, reason: 'invalid', error: 'رابط المرفق غير آمن.' };
 
         const allowedExt = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
-        const ext = (path.extname(parsed.pathname) || '').toLowerCase();
+        const typeExtension = {
+            'image/png': '.png',
+            'image/jpeg': '.jpg',
+            'image/webp': '.webp',
+            'image/gif': '.gif'
+        };
+        let ext = (path.extname(attachment.name || parsed.pathname) || '').toLowerCase();
+        if (!ext) ext = typeExtension[String(attachment.contentType || '').split(';')[0].toLowerCase()] || '';
         if (!allowedExt.has(ext)) {
-            await channel.send('**امتداد الصورة غير مسموح. الصيغ المسموحة: png, jpg, jpeg, webp, gif**').catch(() => {});
-            return null;
+            return { ok: false, reason: 'invalid', error: 'امتداد الصورة غير مدعوم (المسموح: png, jpg, jpeg, webp, gif).' };
         }
 
         const hostname = parsed.hostname.toLowerCase();
+        if (!['cdn.discordapp.com', 'media.discordapp.net'].includes(hostname)) {
+            return { ok: false, reason: 'invalid', error: 'مصدر الصورة ليس مرفق Discord موثوقًا.' };
+        }
         const isPrivateIp = (ip) => {
             if (!net.isIP(ip)) return false;
             if (ip === '127.0.0.1' || ip === '::1') return true;
@@ -240,10 +324,12 @@ async function awaitImageAndSave(channel, userId, guildId, namePrefix) {
             return false;
         };
 
-        if (net.isIP(hostname) && isPrivateIp(hostname)) return null;
+        if (net.isIP(hostname) && isPrivateIp(hostname)) return { ok: false, reason: 'invalid', error: 'عنوان الصورة غير مسموح.' };
         if (!net.isIP(hostname)) {
             const records = await dns.lookup(hostname, { all: true }).catch(() => []);
-            if (!records.length || records.some((record) => isPrivateIp(record.address))) return null;
+            if (!records.length || records.some((record) => isPrivateIp(record.address))) {
+                return { ok: false, reason: 'download', error: 'تعذر التحقق من عنوان خادم الصورة.' };
+            }
         }
 
         fs.mkdirSync(assetsDir, { recursive: true });
@@ -251,66 +337,113 @@ async function awaitImageAndSave(channel, userId, guildId, namePrefix) {
         const res = await axios.get(attachment.url, {
             responseType: 'arraybuffer',
             timeout: 15000,
-            maxRedirects: 5,
+            maxRedirects: 0,
             maxContentLength: 8 * 1024 * 1024,
             maxBodyLength: 8 * 1024 * 1024,
             headers: { 'Accept': 'image/*,*/*' }
         });
 
-        const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
-        if (!contentType.startsWith('image/')) {
-            await channel.send('**الملف المرفوع ليس صورة صالحة**').catch(() => {});
-            return null;
+        const contentType = String(res.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase();
+        const expectedContentTypes = {
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif'
+        };
+        if (contentType !== expectedContentTypes[ext]) {
+            return { ok: false, reason: 'invalid', error: 'نوع الصورة لا يطابق امتداد الملف أو أنه غير مدعوم.' };
         }
 
         const buffer = Buffer.from(res.data);
-        fs.writeFileSync(filePath, buffer);
-        return filePath;
+        const temporaryPath = `${filePath}.${process.pid}.tmp`;
+        try {
+            fs.writeFileSync(temporaryPath, buffer);
+            fs.renameSync(temporaryPath, filePath);
+        } finally {
+            try { if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath); } catch (_) {}
+        }
+        return { ok: true, path: filePath };
     } catch (error) {
         console.error('Error saving interactive image:', error);
-        return null;
+        return { ok: false, reason: 'download', error: `تعذر تنزيل/حفظ الصورة: ${String(error?.message || error).slice(0, 180)}` };
     }
 }
 
 async function sendOrUpdateApplicationPanel(guild, settings) {
     const app = settings.settings.applicationSystem;
-    if (!app.requestsChannelId) return false;
+    if (!app.requestsChannelId) return { sent: false, error: 'لم يتم تحديد روم الطلبات.' };
 
-    const channel = guild.channels.cache.get(app.requestsChannelId) || await guild.channels.fetch(app.requestsChannelId).catch(() => null);
-    if (!channel) return false;
+    let channel = guild.channels.cache.get(app.requestsChannelId);
+    if (!channel) {
+        try {
+            channel = await guild.channels.fetch(app.requestsChannelId);
+        } catch (error) {
+            return { sent: false, error: `تعذر جلب روم الطلبات: ${error?.message || error}` };
+        }
+    }
+    if (!channel || !channel.isTextBased?.() || !channel.messages || typeof channel.send !== 'function') {
+        return { sent: false, error: 'روم الطلبات المحدد غير متاح أو لا يقبل الرسائل.' };
+    }
+
+    const fetchMessageOrNull = async (messageId) => {
+        try {
+            return await channel.messages.fetch(messageId);
+        } catch (error) {
+            if (error?.code === 10008 || error?.status === 404) return null;
+            throw error;
+        }
+    };
 
     const orderEmbed = buildRolesOrderEmbed(guild, settings);
     const components = buildPanelComponents(guild, settings);
 
     let orderMessage = null;
     if (app.orderMessageId) {
-        orderMessage = await channel.messages.fetch(app.orderMessageId).catch(() => null);
+        orderMessage = await fetchMessageOrNull(app.orderMessageId);
     }
 
-    if (orderMessage) {
-        await orderMessage.edit({ embeds: [orderEmbed], components: [] }).catch(() => {});
-    } else {
-        const sentOrder = await channel.send({ embeds: [orderEmbed] });
-        app.orderMessageId = sentOrder.id;
+    let orderError = null;
+    try {
+        if (orderMessage) {
+            await orderMessage.edit({ embeds: [orderEmbed], components: [] });
+        } else {
+            const sentOrder = await channel.send({ embeds: [orderEmbed] });
+            app.orderMessageId = sentOrder.id;
+        }
+    } catch (error) {
+        orderError = error;
+        console.error('Failed to send/update setactive role-order message:', error?.stack || error);
     }
 
-    const payload = {
-        content: '** Choose Your Active role**',
-        components
-    };
+    let persistError = null;
+    try {
+        savePanelState(settings);
+    } catch (error) {
+        persistError = error;
+        console.error('Failed to persist setactive order message state:', error?.stack || error);
+    }
 
+    const payload = { components };
     if (app.panelImagePath && fs.existsSync(app.panelImagePath)) {
-        payload.content = null;
         payload.files = [new AttachmentBuilder(app.panelImagePath)];
+    } else {
+        payload.content = '** Choose Your Active role**';
     }
 
     let panelMessage = null;
     if (app.panelMessageId) {
-        panelMessage = await channel.messages.fetch(app.panelMessageId).catch(() => null);
+        panelMessage = await fetchMessageOrNull(app.panelMessageId);
     }
 
     if (panelMessage) {
-        await panelMessage.edit(payload).catch(async () => {
+        const editPayload = {
+            ...payload,
+            // Empty string clears old panel text; do not send null as message content.
+            content: payload.files ? '' : payload.content,
+            attachments: []
+        };
+        await panelMessage.edit(editPayload).catch(async () => {
             const sent = await channel.send(payload);
             app.panelMessageId = sent.id;
         });
@@ -319,8 +452,34 @@ async function sendOrUpdateApplicationPanel(guild, settings) {
         app.panelMessageId = sent.id;
     }
 
-    saveSettings(settings);
-    return true;
+    try {
+        savePanelState(settings);
+    } catch (error) {
+        persistError = error;
+        console.error('Failed to persist setactive panel state:', error?.stack || error);
+    }
+    return {
+        sent: true,
+        orderError: orderError?.message || null,
+        persistError: persistError?.message || null
+    };
+}
+
+async function refreshPanelNotice(guild, settings) {
+    settings = loadSettings();
+    const app = settings.settings.applicationSystem;
+    if (!app.enabled) return 'تم حفظ الإعداد، لكن نظام التقديم معطل حالياً.';
+    if (!app.requestsChannelId) return 'تم حفظ الإعداد، لكن لم يتم تحديد روم الطلبات بعد.';
+    const result = await sendOrUpdateApplicationPanel(guild, settings);
+    if (!result.sent) return `تم حفظ الإعداد، لكن تعذر إرسال/تحديث البانل: ${result.error || 'خطأ غير معروف'}`;
+    const warnings = [];
+    if (result.orderError) warnings.push(`رسالة ترتيب الرولات: ${result.orderError}`);
+    if (result.persistError) warnings.push(`حفظ الإعدادات: ${result.persistError}`);
+    const validRoleCount = (settings.settings.interactiveRoles || []).filter((id) => guild.roles.cache.has(id)).length;
+    if (app.displayType === 'buttons' && validRoleCount > 24) warnings.push('نمط الأزرار يعرض أول 24 رول فقط مع زر الشروط؛ اختر المنيو لعرض حتى 25 رول.');
+    return warnings.length
+        ? `تم إرسال/تحديث بانل الطلبات مع تحذير: ${warnings.join(' | ').slice(0, 700)}`
+        : 'تم إرسال/تحديث بانل الطلبات بنجاح.';
 }
 
 module.exports = {
@@ -360,9 +519,12 @@ async function handleSetActiveInteraction(interaction) {
                 settings.settings.exceptions = [];
             }
             saveSettings(settings);
-            const txt = app.enabled
+            let txt = app.enabled
                 ? '**تم تفعيل نظام التقديم الجديد. تم تعطيل منطق روم الطلبات والاستثناءات القديم بالكامل.**'
                 : '**تم تعطيل نظام التقديم الجديد والرجوع للنظام القديم.**';
+            if (app.enabled && app.requestsChannelId) {
+                txt += `\n${await refreshPanelNotice(interaction.guild, settings)}`;
+            }
             return interaction.update({ content: txt, components: getPersistentMenuRows(settings), embeds: [] });
         }
 
@@ -452,7 +614,7 @@ async function handleSetActiveInteraction(interaction) {
                     { name: 'روم المسؤولين', value: app.managersChannelId ? `<#${app.managersChannelId}>` : '**غير محدد**', inline: true },
                     { name: 'طريقة العرض', value: `**${app.displayType === 'menu' ? 'منيو' : 'أزرار'}**`, inline: true },
                     { name: 'الشروط', value: formatConditionsMap(app.roleConditions, interaction.guild), inline: false },
-                    { name: 'قوانين التقديم', value: (app.rulesText || '').trim() || '**لا توجد قوانين**', inline: false }
+                    { name: 'قوانين التقديم', value: (app.rulesText || '').trim().slice(0, 1024) || '**لا توجد قوانين**', inline: false }
                 );
             return interaction.update({ embeds: [embed], components: [getBackRow()], content: null });
         }
@@ -467,39 +629,83 @@ async function handleSetActiveInteraction(interaction) {
     if (customId === 'setactive_select_interactive_roles') {
         settings.settings.interactiveRoles = interaction.values;
         saveSettings(settings);
-        if (app.enabled && app.requestsChannelId) {
-            await sendOrUpdateApplicationPanel(interaction.guild, settings).catch(() => {});
-        }
-        return interaction.update({ content: '**تم تحديث الرولات التفاعلية بنجاح**', components: getPersistentMenuRows(settings), embeds: [] });
+        const notice = await refreshPanelNotice(interaction.guild, settings);
+        return interaction.update({ content: `**تم تحديث الرولات التفاعلية.**\n${notice}`, components: getPersistentMenuRows(settings), embeds: [] });
     }
 
     if (customId === 'setactive_select_app_requests_channel') {
-        app.requestsChannelId = interaction.values[0];
+        const nextRequestsChannelId = interaction.values[0];
+        if (app.requestsChannelId !== nextRequestsChannelId) {
+            app.panelMessageId = null;
+            app.orderMessageId = null;
+        }
+        app.requestsChannelId = nextRequestsChannelId;
         saveSettings(settings);
         await interaction.update({ content: `**تم تحديد روم الطلبات: <#${app.requestsChannelId}>**\n**الخطوة التالية: ارفع صورة بانل الطلبات الآن**`, components: getPersistentMenuRows(settings), embeds: [] });
-        const imagePath = await awaitImageAndSave(interaction.channel, interaction.user.id, interaction.guild.id, 'request_panel');
+        const imageResult = await awaitImageAndSave(interaction.channel, interaction.user.id, interaction.guild.id, 'request_panel');
+        const imagePath = imageResult.ok ? imageResult.path : null;
         if (imagePath) {
             app.panelImagePath = imagePath;
-            saveSettings(settings);
         }
-        await sendOrUpdateApplicationPanel(interaction.guild, settings).catch(() => {});
+        try {
+            const latestSettings = loadSettings();
+            const latestApp = latestSettings.settings.applicationSystem;
+            if (latestApp.requestsChannelId !== nextRequestsChannelId) {
+                return interaction.followUp({ content: '**تغير روم الطلبات أثناء انتظار الصورة؛ لم أرسل البانل إلى الروم القديم. أعد تحديد الروم.**', ephemeral: true });
+            }
+            if (imagePath) latestApp.panelImagePath = imagePath;
+            const result = await sendOrUpdateApplicationPanel(interaction.guild, latestSettings);
+            let message = result.sent
+                ? (imagePath ? '**تم حفظ الصورة وإرسال/تحديث بانل الطلبات في الروم المحدد.**' : imageResult.reason === 'timeout'
+                    ? '**انتهت مهلة الصورة؛ تم إرسال/تحديث البانل دون صورة جديدة.**'
+                    : `**تعذر استخدام الصورة: ${imageResult.error || 'خطأ غير معروف'} تم إرسال/تحديث البانل دون صورة جديدة.**`)
+                : `**تعذر إرسال بانل الطلبات: ${result.error || 'تحقق من الروم المحدد.'}**`;
+            if (result.sent && result.orderError) message += `\n**تعذر تحديث رسالة ترتيب الرولات، لكن تم إرسال البانل:** ${String(result.orderError).slice(0, 250)}`;
+            if (result.sent && result.persistError) message += `\n**تحذير: أُرسل البانل لكن تعذر حفظ الإعدادات:** ${String(result.persistError).slice(0, 220)}`;
+            const validRoleCount = (latestSettings.settings.interactiveRoles || []).filter((id) => interaction.guild.roles.cache.has(id)).length;
+            if (result.sent && latestApp.displayType === 'buttons' && validRoleCount > 24) message += '\n**تنبيه: نمط الأزرار يعرض أول 24 رول فقط؛ اختر المنيو لعرض حتى 25 رول.**';
+            await interaction.followUp({ content: message, ephemeral: true });
+        } catch (error) {
+            console.error('Failed to send setactive application panel:', error?.stack || error);
+            const detail = describeDeliveryError(error);
+            await interaction.followUp({ content: `**تعذر إرسال/تحديث بانل الطلبات.** تحقق من صلاحيات القناة إذا كان الخطأ متعلقًا بها، وتفاصيل الخطأ:\n\`${detail}\``, ephemeral: true }).catch(() => {});
+        }
         return;
     }
 
     if (customId === 'setactive_select_app_managers_channel') {
-        app.managersChannelId = interaction.values[0];
+        const selectedManagersChannelId = interaction.values[0];
+        app.managersChannelId = selectedManagersChannelId;
         saveSettings(settings);
         await interaction.update({ content: `**تم تحديد روم المسؤولين: <#${app.managersChannelId}>**\n**الخطوة التالية: ارفع صورة خط روم المسؤولين الآن**`, components: getPersistentMenuRows(settings), embeds: [] });
-        const imagePath = await awaitImageAndSave(interaction.channel, interaction.user.id, interaction.guild.id, 'managers_panel');
-        if (imagePath) {
-            app.managersImagePath = imagePath;
-            saveSettings(settings);
-            const managersChannel = interaction.guild.channels.cache.get(app.managersChannelId);
-            if (managersChannel) {
-                const embed = new EmbedBuilder().setTitle('تهيئة روم المسؤولين').setDescription('**تم حفظ صورة الخط الخاصة بطلبات الرولات التفاعلية**').setColor(colorManager.getColor ? colorManager.getColor() : '#0099ff');
-                await managersChannel.send({ embeds: [embed], files: [new AttachmentBuilder(imagePath)] }).catch(() => {});
-            }
+        const imageResult = await awaitImageAndSave(interaction.channel, interaction.user.id, interaction.guild.id, 'managers_panel');
+        const imagePath = imageResult.ok ? imageResult.path : null;
+        const latestSettings = loadSettings();
+        const latestApp = latestSettings.settings.applicationSystem;
+        if (latestApp.managersChannelId !== selectedManagersChannelId) {
+            return interaction.followUp({ content: '**تغير روم المسؤولين أثناء انتظار الصورة؛ لم أرسل الصورة إلى الروم القديم. أعد تحديد الروم.**', ephemeral: true });
         }
+        if (imagePath) {
+            latestApp.managersImagePath = imagePath;
+            saveSettings(latestSettings);
+        }
+        const managersChannel = interaction.guild.channels.cache.get(latestApp.managersChannelId)
+            || await interaction.guild.channels.fetch(latestApp.managersChannelId).catch(() => null);
+        if (!managersChannel) {
+            return interaction.followUp({ content: imagePath
+                ? '**تعذر العثور على روم المسؤولين المحدد؛ تم حفظ الصورة دون إرسالها.**'
+                : '**تعذر الوصول إلى روم المسؤولين المحدد؛ لم يتم إرسال أي صورة.**', ephemeral: true });
+        }
+        if (imagePath && managersChannel) {
+            const embed = new EmbedBuilder().setTitle('تهيئة روم المسؤولين').setDescription('**تم حفظ صورة الخط الخاصة بطلبات الرولات التفاعلية**').setColor(colorManager.getColor ? colorManager.getColor() : '#0099ff');
+            await managersChannel.send({ embeds: [embed], files: [new AttachmentBuilder(imagePath)] });
+        }
+        const managersResult = imagePath
+            ? '**تم حفظ صورة روم المسؤولين وإرسالها.**'
+            : imageResult.reason === 'timeout'
+                ? '**انتهت مهلة الصورة؛ تم تحديد روم المسؤولين دون صورة.**'
+                : `**تعذر استخدام صورة روم المسؤولين: ${imageResult.error || 'خطأ غير معروف'}**`;
+        await interaction.followUp({ content: managersResult, ephemeral: true });
         return;
     }
 
@@ -523,9 +729,9 @@ async function handleSetActiveInteraction(interaction) {
         const current = app.roleConditions?.[roleId] || {};
         const modal = new ModalBuilder().setCustomId(`setactive_role_cond_modal_${roleId}`).setTitle('شروط التقديم للرول');
         modal.addComponents(
-            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('messages_required').setLabel('عدد الرسائل المطلوبة (اختياري)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('مثال: 100').setValue(String(current.messagesRequired || ''))),
-            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('hours_required').setLabel('عدد ساعات الفويس المطلوبة (اختياري)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('مثال: 20').setValue(String(current.voiceHoursRequired || ''))),
-            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('account_age_days').setLabel('عمر الحساب بالأيام (اختياري)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('مثال: 30').setValue(String(current.accountAgeDays || '')))
+            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('messages_required').setLabel('عدد الرسائل المطلوبة (اختياري)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('مثال: 100').setValue(String(current.messagesRequired || '').slice(0, 100))),
+            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('hours_required').setLabel('عدد ساعات الفويس المطلوبة (اختياري)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('مثال: 20').setValue(String(current.voiceHoursRequired || '').slice(0, 100))),
+            new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('account_age_days').setLabel('عمر الحساب بالأيام (اختياري)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('مثال: 30').setValue(String(current.accountAgeDays || '').slice(0, 100)))
         );
         return interaction.showModal(modal);
     }
@@ -542,10 +748,8 @@ async function handleSetActiveInteraction(interaction) {
         app.defaultButtonEmoji = interaction.fields.getTextInputValue('button_emoji').trim() || null;
         app.defaultMenuEmoji = interaction.fields.getTextInputValue('menu_emoji').trim() || null;
         saveSettings(settings);
-        if (app.enabled && app.requestsChannelId) {
-            await sendOrUpdateApplicationPanel(interaction.guild, settings).catch(() => {});
-        }
-        return interaction.reply({ content: '**تم تحديث طريقة العرض والإيموجي وإرسال/تحديث بانل الطلبات**', components: getPersistentMenuRows(settings), ephemeral: true });
+        const notice = await refreshPanelNotice(interaction.guild, settings);
+        return interaction.reply({ content: `**تم تحديث طريقة العرض والإيموجي.**\n${notice}`, components: getPersistentMenuRows(settings), ephemeral: true });
     }
 
 
@@ -553,11 +757,9 @@ async function handleSetActiveInteraction(interaction) {
         const rulesText = interaction.fields.getTextInputValue('rules_text').trim();
         app.rulesText = rulesText;
         saveSettings(settings);
-        if (app.enabled && app.requestsChannelId) {
-            await sendOrUpdateApplicationPanel(interaction.guild, settings).catch(() => {});
-        }
+        const notice = await refreshPanelNotice(interaction.guild, settings);
         return interaction.reply({
-            content: rulesText ? '**تم حفظ قوانين التقديم وتحديث رسالة ترتيب الرولات**' : '**تم حذف قوانين التقديم وتحديث رسالة ترتيب الرولات**',
+            content: `${rulesText ? '**تم حفظ قوانين التقديم.**' : '**تم حذف قوانين التقديم.**'}\n${notice}`,
             components: getPersistentMenuRows(settings),
             ephemeral: true
         });

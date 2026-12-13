@@ -86,7 +86,8 @@ const TEMP_SETTINGS_META = {
   top: { label: 'Top',},
   controls: { label: 'Controls' },
   refresh: { label: 'Refresh'},
-  close: { label: 'Close' }
+  close: { label: 'Close'},
+  support: { label: 'Support'}
 };
 
 const ACTION_OPTIONS = [
@@ -158,6 +159,9 @@ function migrateDataStructure(raw) {
     if (!('topMessageId' in guildConfig)) guildConfig.topMessageId = null;
     if (!Number.isFinite(guildConfig.topLastUpdatedAt)) guildConfig.topLastUpdatedAt = 0;
     if (!('topSeparatorImage' in guildConfig) || !guildConfig.topSeparatorImage || typeof guildConfig.topSeparatorImage !== 'object') guildConfig.topSeparatorImage = null;
+    if (!('supportCategoryId' in guildConfig)) guildConfig.supportCategoryId = null;
+    if (!('supportLobbyChannelId' in guildConfig)) guildConfig.supportLobbyChannelId = null;
+    if (!guildConfig.supportRooms || typeof guildConfig.supportRooms !== 'object' || Array.isArray(guildConfig.supportRooms)) guildConfig.supportRooms = {};
   }
 
   for (const profile of Object.values(migrated.users)) {
@@ -280,6 +284,9 @@ function getGuildConfig(guildId) {
       topMessageId: null,
       topLastUpdatedAt: 0,
       topSeparatorImage: null,
+      supportCategoryId: null,
+      supportLobbyChannelId: null,
+      supportRooms: {},
       autoCleanEnabled: false,
       autoCleanIntervalMs: DEFAULT_AUTO_CLEAN_MS,
       maxRoomAgeMs: 0,
@@ -1790,6 +1797,8 @@ function createSettingsEmbed(guild, actorId) {
       `**Music Bot Room:** ${formatChannelReference(config.musicChannelId)}`,
       `**Top Board:** ${formatChannelReference(config.topChannelId)}`,
       `**Top Divider Image:** ${config.topSeparatorImage?.fileName ? '**محفوظة**' : '**غير مرفوعة**'}`,
+      `**Support Category:** ${config.supportCategoryId ? `<#${config.supportCategoryId}>` : '**غير محددة**'}`,
+      `**Support Lobby:** ${config.supportLobbyChannelId ? `<#${config.supportLobbyChannelId}>` : '**غير منشأة**'}`,
       `**Controller Card Color:** ${getControlCardColorSummary(config)}`,
       `**Auto Clean:** ${boolText(config.autoCleanEnabled)} — ${formatDuration(config.autoCleanIntervalMs)}`,
       `**Room Lifetime:** ${formatDuration(config.maxRoomAgeMs)}`,
@@ -1831,7 +1840,8 @@ function buildSettingsRows(userId) {
     new ActionRowBuilder().addComponents(
       makeSettingsButton('controls'),
       makeSettingsButton('refresh'),
-      makeSettingsButton('close')
+      makeSettingsButton('close'),
+      makeSettingsButton('support')
     )
   ];
 }
@@ -2514,6 +2524,94 @@ async function createOrMoveToTempRoom(member) {
   });
 }
 
+async function createOrMoveToSupportRoom(member, enteredLobbyId) {
+  return runSerialized(`support:create:${member.guild.id}`, async () => {
+    const guild = member.guild;
+    const config = getGuildConfig(guild.id);
+    if (!config.supportCategoryId || !config.supportLobbyChannelId) return null;
+    // Use the channel ID from the gateway event: GuildMember.voice can briefly lag
+    // behind voiceStateUpdate, especially while another Support room is being created.
+    if (enteredLobbyId && enteredLobbyId !== config.supportLobbyChannelId) return null;
+
+    const category = guild.channels.cache.get(config.supportCategoryId)
+      || await guild.channels.fetch(config.supportCategoryId).catch(() => null);
+    if (!category || category.type !== ChannelType.GuildCategory) return null;
+
+    config.supportRooms ||= {};
+    const activeNumbers = new Set();
+    for (const [channelId, storedNumber] of Object.entries(config.supportRooms)) {
+      const activeChannel = guild.channels.cache.get(channelId)
+        || await guild.channels.fetch(channelId).catch(() => null);
+      if (activeChannel) activeNumbers.add(Number(storedNumber) || Number(activeChannel.name.match(/^Support (\d+)$/i)?.[1]) || 0);
+      else delete config.supportRooms[channelId];
+    }
+    let number = 1;
+    while (activeNumbers.has(number)) number++;
+
+    let supportRoom;
+    try {
+      const permissionOverwrites = category.permissionOverwrites.cache.map(overwrite => ({
+        id: overwrite.id,
+        type: overwrite.type,
+        allow: overwrite.allow.bitfield,
+        deny: overwrite.deny.bitfield
+      }));
+      const upsertOverwrite = (id, type, allow, deny) => {
+        const index = permissionOverwrites.findIndex(overwrite => overwrite.id === id);
+        const overwrite = { id, type, allow, deny };
+        if (index === -1) permissionOverwrites.push(overwrite);
+        else permissionOverwrites[index] = overwrite;
+      };
+      // Hide the channel from @everyone, preserve category role access (staff),
+      // and explicitly grant access to the requester and this bot.
+      upsertOverwrite(guild.id, 0, [], ['ViewChannel', 'Connect']);
+      upsertOverwrite(member.id, 1, ['ViewChannel', 'Connect'], []);
+      if (guild.members.me) {
+        upsertOverwrite(guild.members.me.id, 1, ['ViewChannel', 'Connect', 'ManageChannels', 'MoveMembers'], []);
+      }
+
+      supportRoom = await guild.channels.create({
+        name: `Support ${number}`,
+        type: ChannelType.GuildVoice,
+        parent: category.id,
+        permissionOverwrites,
+        reason: `Temporary Support room for ${member.user.tag}`
+      });
+      config.supportRooms[supportRoom.id] = number;
+      scheduleSave();
+      await member.voice.setChannel(supportRoom, 'Move member from Support lobby to their temporary Support room');
+      return supportRoom;
+    } catch (error) {
+      if (supportRoom) {
+        delete config.supportRooms[supportRoom.id];
+        scheduleSave();
+        await supportRoom.delete('Failed to move member into temporary Support room').catch(() => {});
+      }
+      console.error(`[temp] Failed to create/move Support room for ${member.id} in guild ${guild.id}:`, {
+        code: error?.code,
+        message: error?.message,
+        categoryId: config.supportCategoryId,
+        lobbyId: config.supportLobbyChannelId
+      }, error);
+      return null;
+    }
+  });
+}
+
+async function cleanupEmptySupportRoom(guild, channelId) {
+  return runSerialized(`support:cleanup:${guild.id}:${channelId}`, async () => {
+    const config = getGuildConfig(guild.id);
+    if (!config.supportRooms?.[channelId]) return false;
+    const channel = guild.channels.cache.get(channelId)
+      || await guild.channels.fetch(channelId).catch(() => null);
+    if (channel && channel.members?.size > 0) return false;
+    delete config.supportRooms[channelId];
+    scheduleSave();
+    if (channel) await channel.delete('Temporary Support room became empty');
+    return true;
+  });
+}
+
 function getRoomJobKey(guildId, ownerId) {
   return `${guildId}:${ownerId}`;
 }
@@ -2923,6 +3021,17 @@ async function handleVoiceStateUpdate(oldState, newState) {
   const guild = newState.guild;
   const config = getGuildConfig(guild.id);
 
+  if (newState.channelId && newState.channelId === config.supportLobbyChannelId && oldState.channelId !== config.supportLobbyChannelId) {
+    await createOrMoveToSupportRoom(newState.member, newState.channelId).catch(error => {
+      console.error(`[temp] Support lobby entry handler failed for ${newState.member.id}:`, error);
+    });
+  }
+  if (oldState.channelId && oldState.channelId !== newState.channelId && config.supportRooms?.[oldState.channelId]) {
+    await cleanupEmptySupportRoom(guild, oldState.channelId).catch(error => {
+      console.error(`[temp] Failed to clean empty Support room ${oldState.channelId}:`, error);
+    });
+  }
+
   if (newState.channelId && newState.channelId === config.creatorChannelId) {
     await createOrMoveToTempRoom(newState.member);
   }
@@ -3126,6 +3235,22 @@ async function handleSettingsButton(interaction) {
         new ChannelSelectMenuBuilder()
           .setCustomId(`temp_settings_category_select:${userId}`)
           .setPlaceholder('اختر كاتوقري')
+          .setChannelTypes(ChannelType.GuildCategory)
+          .setMinValues(1)
+          .setMaxValues(1)
+      )],
+      ephemeral: true
+    }).catch(() => {});
+    return true;
+  }
+
+  if (action === 'temp_settings_support') {
+    await interaction.reply({
+      content: '**اختر الكاتوقري التي ستُنشأ بداخلها ردهة Support وغرف الدعم المؤقتة.**',
+      components: [new ActionRowBuilder().addComponents(
+        new ChannelSelectMenuBuilder()
+          .setCustomId(`temp_settings_support_category_select:${userId}`)
+          .setPlaceholder('اختر كاتوقري الدعم')
           .setChannelTypes(ChannelType.GuildCategory)
           .setMinValues(1)
           .setMaxValues(1)
@@ -3398,6 +3523,46 @@ async function handleSettingsSelect(interaction) {
         { name: '**روم الإنشاء الحالي**', value: creator ? `<#${creator.id}>` : '**تعذر إنشاؤه حالياً**', inline: true }
       ]
     });
+    return true;
+  }
+
+  if (action === 'temp_settings_support_category_select') {
+    const categoryId = interaction.values[0];
+    const category = interaction.guild.channels.cache.get(categoryId)
+      || await interaction.guild.channels.fetch(categoryId).catch(() => null);
+    if (!category || category.type !== ChannelType.GuildCategory) {
+      await interaction.update({ content: '❌ لم أتمكن من العثور على الكاتوقري المحددة.', components: [] }).catch(() => {});
+      return true;
+    }
+    const previousCategoryId = config.supportCategoryId;
+    const previousLobbyId = config.supportLobbyChannelId;
+    let lobby = previousLobbyId
+      ? interaction.guild.channels.cache.get(previousLobbyId) || await interaction.guild.channels.fetch(previousLobbyId).catch(() => null)
+      : null;
+    try {
+      if (lobby) {
+        if (lobby.name !== 'Support...') await lobby.setName('Support...');
+        if (lobby.parentId !== category.id) await lobby.setParent(category.id);
+      } else {
+        lobby = await interaction.guild.channels.create({
+          name: 'Support...',
+          type: ChannelType.GuildVoice,
+          parent: category.id,
+          reason: `Temp Support lobby configured by ${interaction.user.tag}`
+        });
+      }
+      config.supportCategoryId = category.id;
+      config.supportLobbyChannelId = lobby.id;
+      scheduleSave();
+      await interaction.update({ content: `✅ تم إعداد نظام الدعم. ادخل ردهة <#${lobby.id}> لإنشاء غرفة Support خاصة بك.`, components: [] }).catch(() => {});
+      await updateSettingsPanelMessage(interaction.guild, userId);
+    } catch (error) {
+      config.supportCategoryId = previousCategoryId;
+      config.supportLobbyChannelId = previousLobbyId;
+      scheduleSave();
+      console.error('[temp] Failed to configure Support lobby:', error);
+      await interaction.update({ content: `❌ تعذر إنشاء ردهة Support. تحقق من صلاحيات إدارة القنوات.\n\`${String(error?.message || error).slice(0, 250)}\``, components: [] }).catch(() => {});
+    }
     return true;
   }
 

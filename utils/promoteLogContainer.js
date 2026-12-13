@@ -143,7 +143,7 @@ function promoteLogPayload(type, data, guild, client) {
     };
 }
 
-function quickPromotionLogPayload({ action, levels, author, details, guild, client }) {
+function quickPromotionLogPayload({ action, levels, author, details, guild, client, previousHistory = '' }) {
     const isPromotion = action === 'up';
     const title = isPromotion ? 'Quick Promotion Log' : 'Quick Demotion Log';
     const actionText = isPromotion ? 'Promotion | ترقية' : 'Demotion | تنزيل';
@@ -157,7 +157,7 @@ function quickPromotionLogPayload({ action, levels, author, details, guild, clie
         sections.push(`**${label} :**\n${text}`);
     }
 
-    const body = [
+    const currentEntry = [
         `**Status :** Completed successfully`,
         `**Action :** ${actionText}`,
         `**Levels :** ${levels}`,
@@ -165,22 +165,39 @@ function quickPromotionLogPayload({ action, levels, author, details, guild, clie
         sections.join('\n\n'),
         `**Time (Asia/Riyadh) :** ${formatRiyadhTime()}`
     ].filter(Boolean).join('\n\n');
+    // Keep one cumulative history in the same message rather than replacing its prior entry.
+    const fullHistory = [previousHistory, currentEntry].filter(Boolean).join('\n\n━━━━━━━━━━━━━━━━━━━━\n\n');
+    // Each message uses at most 36 text displays (3,900 chars each), leaving room
+    // for title, separators and footer while staying below Discord's 40-component limit.
+    const maxPageLength = 3900 * 36;
+    const pageTexts = [];
+    for (let offset = 0; offset < fullHistory.length; offset += maxPageLength) {
+        pageTexts.push(fullHistory.slice(offset, offset + maxPageLength));
+    }
+    if (!pageTexts.length) pageTexts.push('');
 
-    const section = new SectionBuilder()
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${title}`))
-        .setThumbnailAccessory(new ThumbnailBuilder()
-            .setURL(guild?.iconURL?.({ extension: 'png', size: 128 }) || client?.user?.displayAvatarURL?.({ extension: 'png', size: 128 }) || 'https://cdn.discordapp.com/embed/avatars/0.png')
-            .setDescription('Quick promotion log'));
+    const pages = pageTexts.map(pageText => {
+        const textChunks = pageText.match(/[\s\S]{1,3900}/g) || [''];
+        const section = new SectionBuilder()
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${title}`))
+            .setThumbnailAccessory(new ThumbnailBuilder()
+                .setURL(guild?.iconURL?.({ extension: 'png', size: 128 }) || client?.user?.displayAvatarURL?.({ extension: 'png', size: 128 }) || 'https://cdn.discordapp.com/embed/avatars/0.png')
+                .setDescription('Quick promotion log'));
 
-    const container = new ContainerBuilder()
-        .setAccentColor(isPromotion ? 0x2596be : 0xed4245)
-        .addSectionComponents(section)
-        .addSeparatorComponents(new SeparatorBuilder())
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(body.slice(0, 3900)))
-        .addSeparatorComponents(new SeparatorBuilder())
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${guild?.name || 'Server'} • Quick Promote System`));
+        const container = new ContainerBuilder()
+            .setAccentColor(isPromotion ? 0x2596be : 0xed4245)
+            .addSectionComponents(section)
+            .addSeparatorComponents(new SeparatorBuilder());
+        for (const chunk of textChunks) {
+            container.addTextDisplayComponents(new TextDisplayBuilder().setContent(chunk));
+        }
+        container
+            .addSeparatorComponents(new SeparatorBuilder())
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${guild?.name || 'Server'} • Quick Promote System`));
+        return { components: [container], flags: MessageFlags.IsComponentsV2 };
+    });
 
-    return { components: [container], flags: MessageFlags.IsComponentsV2 };
+    return { ...pages[pages.length - 1], pages, historyText: pageTexts[pageTexts.length - 1] };
 }
 
 module.exports = { createPromoteLogContainer, promoteLogPayload, quickPromotionLogPayload, formatRiyadhTime };
