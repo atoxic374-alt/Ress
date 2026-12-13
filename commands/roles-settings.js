@@ -19,6 +19,8 @@ const pendingPanelTimeouts = new Map();
 const pendingBulkDeletes = new Map();
 const pendingRoleApprovals = new Set();
 const pendingRoleRequestSubmissions = new Set();
+const activeRolePlacementSchedules = new Map();
+const rolePositionQueues = new Map();
 const restoreSessions = new Map();
 const adminRolesPath = path.join(__dirname, '..', 'data', 'adminRoles.json');
 const roleGrantHistoryPath = path.join(__dirname, '..', 'data', 'roleGrantHistory.json');
@@ -179,14 +181,24 @@ async function configureRequestAllowedRolesByReaction(interaction, adminRoleIds)
 }
 
 function getValidOwnerRoleEntry(guild, ownerId, deletedBy = 'system_cleanup') {
-  const roleEntry = findRoleByOwner(guild.id, ownerId);
-  if (!roleEntry) return null;
+  const ownerEntries = getGuildRoles(guild.id)
+    .filter(entry => entry.ownerId === ownerId)
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  if (!ownerEntries.length) return null;
 
-  const roleExists = guild.roles.cache.has(roleEntry.roleId);
-  if (roleExists) return roleEntry;
+  const validEntries = [];
+  for (const entry of ownerEntries) {
+    if (guild.roles.cache.has(entry.roleId)) {
+      validEntries.push(entry);
+    } else {
+      deleteRoleEntry(entry.roleId, deletedBy);
+    }
+  }
 
-  deleteRoleEntry(roleEntry.roleId, deletedBy);
-  return null;
+  if (validEntries.length > 1) {
+    console.warn(`[PrivateRole] Found ${validEntries.length} registered roles for owner ${ownerId} in guild ${guild.id}; keeping the oldest as canonical.`);
+  }
+  return validEntries[0] || null;
 }
 
 function buildSettingsMenu(userId, client) {
@@ -879,48 +891,119 @@ async function getRankedSpecialRoles(guild, guildConfig) {
   return ranked;
 }
 
-async function reorderSpecialRolesByTop(guild, guildConfig) {
-  if (!guildConfig?.roleCategoryId) return;
-
-  const referenceRole = guild.roles.cache.get(guildConfig.roleCategoryId)
-    || await guild.roles.fetch(guildConfig.roleCategoryId).catch(() => null);
-  if (!referenceRole || !referenceRole.editable) return;
-
-  const ranked = await getRankedSpecialRoles(guild, guildConfig);
-  const rankedOrder = new Map(ranked.map((entry, index) => [entry.roleId, index]));
-
-  const rolesInScope = getGuildRoles(guild.id)
-    .map(entry => guild.roles.cache.get(entry.roleId))
-    .filter(role => role && role.editable && role.id !== referenceRole.id)
-    .sort((a, b) => {
-      const aRank = rankedOrder.has(a.id) ? rankedOrder.get(a.id) : Number.MAX_SAFE_INTEGER;
-      const bRank = rankedOrder.has(b.id) ? rankedOrder.get(b.id) : Number.MAX_SAFE_INTEGER;
-      if (aRank !== bRank) return aRank - bRank;
-      return b.position - a.position;
-    });
-
-  if (!rolesInScope.length) return;
-
-  let desiredPosition = Math.max(1, referenceRole.position - 1);
-  for (const role of rolesInScope) {
-    await role.setPosition(desiredPosition).catch(() => {});
-    if (desiredPosition > 1) desiredPosition -= 1;
+async function withRolePositionLock(guild, operation) {
+  const key = guild.id;
+  const previous = rolePositionQueues.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const queued = previous.catch(() => {}).then(() => gate);
+  rolePositionQueues.set(key, queued);
+  await previous.catch(() => {});
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (rolePositionQueues.get(key) === queued) rolePositionQueues.delete(key);
   }
+}
+
+async function getRoleCategoryReference(guild, guildConfig) {
+  if (!guildConfig?.roleCategoryId) return null;
+  return guild.roles.cache.get(guildConfig.roleCategoryId)
+    || await guild.roles.fetch(guildConfig.roleCategoryId).catch(() => null);
+}
+
+async function reorderSpecialRolesByTop(guild, guildConfig) {
+  if (!guildConfig?.roleCategoryId) return false;
+  return withRolePositionLock(guild, async () => {
+    const referenceRole = await getRoleCategoryReference(guild, guildConfig);
+    if (!referenceRole || !referenceRole.editable) return false;
+
+    const ranked = await getRankedSpecialRoles(guild, guildConfig);
+    const rankedOrder = new Map(ranked.map((entry, index) => [entry.roleId, index]));
+    const rolesInScope = getGuildRoles(guild.id)
+      .map(entry => guild.roles.cache.get(entry.roleId))
+      .filter(role => role && role.editable && role.id !== referenceRole.id)
+      .sort((a, b) => {
+        const aRank = rankedOrder.has(a.id) ? rankedOrder.get(a.id) : Number.MAX_SAFE_INTEGER;
+        const bRank = rankedOrder.has(b.id) ? rankedOrder.get(b.id) : Number.MAX_SAFE_INTEGER;
+        if (aRank !== bRank) return aRank - bRank;
+        return b.position - a.position;
+      });
+
+    if (!rolesInScope.length) return true;
+    const desiredPositions = rolesInScope.map((role, index) => ({
+      role: role.id,
+      position: referenceRole.position - index - 1
+    }));
+    if (desiredPositions.some(entry => entry.position < 1)) {
+      console.warn(`[PrivateRole] لا توجد مواضع كافية أسفل الرول الرئيسي ${referenceRole.id} في السيرفر ${guild.id}.`);
+      return false;
+    }
+    await guild.roles.setPositions(desiredPositions);
+    return true;
+  });
+}
+
+async function reconcileSpecialRolePlacement(guild) {
+  const guildConfig = getGuildConfig(guild.id);
+  if (!guildConfig?.roleCategoryId) return { checked: 0, moved: 0 };
+
+  return withRolePositionLock(guild, async () => {
+    const referenceRole = await getRoleCategoryReference(guild, guildConfig);
+    if (!referenceRole || !referenceRole.editable) {
+      console.warn(`[PrivateRole] الرول الرئيسي غير موجود أو لا يمكن للبوت تحريكه في السيرفر ${guild.id}.`);
+      return { checked: 0, moved: 0, failed: true };
+    }
+
+    const rolesInScope = getGuildRoles(guild.id)
+      .map(entry => guild.roles.cache.get(entry.roleId))
+      .filter(role => role && role.id !== referenceRole.id)
+      .sort((a, b) => b.position - a.position || a.id.localeCompare(b.id));
+    if (!rolesInScope.length) return { checked: 0, moved: 0 };
+
+    const uneditable = rolesInScope.filter(role => !role.editable);
+    if (uneditable.length) {
+      console.warn(`[PrivateRole] تعذر تحريك ${uneditable.length} رول خاص بسبب ترتيب الرولات/الصلاحيات في السيرفر ${guild.id}.`);
+    }
+    const movableRoles = rolesInScope.filter(role => role.editable);
+    const desiredPositions = movableRoles.map((role, index) => ({
+      role: role.id,
+      position: referenceRole.position - index - 1
+    }));
+    if (desiredPositions.some(entry => entry.position < 1)) {
+      console.warn(`[PrivateRole] لا توجد مواضع كافية لوضع جميع الرولات أسفل الرول الرئيسي ${referenceRole.id} في السيرفر ${guild.id}.`);
+      return { checked: rolesInScope.length, moved: 0, failed: true };
+    }
+
+    const currentPositions = new Map(rolesInScope.map(role => [role.id, role.position]));
+    const changed = desiredPositions.filter(entry => currentPositions.get(entry.role) !== entry.position);
+    if (!changed.length) return { checked: rolesInScope.length, moved: 0 };
+
+    try {
+      await guild.roles.setPositions(desiredPositions);
+      console.log(`[PrivateRole] أعيد ترتيب ${changed.length} رول خاص تحت الرول الرئيسي في السيرفر ${guild.id}.`);
+      return { checked: rolesInScope.length, moved: changed.length };
+    } catch (error) {
+      console.error(`[PrivateRole] فشلت مصالحة مواضع الرولات في السيرفر ${guild.id}:`, error.message);
+      return { checked: rolesInScope.length, moved: 0, failed: true };
+    }
+  });
 }
 
 async function applyRoleCategoryPosition(role, guildConfig) {
   if (!role || !guildConfig?.roleCategoryId) return true;
-  const referenceRole = role.guild.roles.cache.get(guildConfig.roleCategoryId)
-    || await role.guild.roles.fetch(guildConfig.roleCategoryId).catch(() => null);
-  if (!referenceRole || !role.editable) return false;
-  // لا نعيد حساب وتحريك كل الرولات عند إنشاء رول واحد؛ طلب واحد يكفي لوضعه تحت المرجع.
-  try {
-    await role.setPosition(Math.max(1, referenceRole.position - 1));
-    return true;
-  } catch (error) {
-    console.warn(`[PrivateRole] تعذر وضع الرول ${role.id} تحت رول التصنيف ${referenceRole.id}:`, error.message);
-    return false;
-  }
+  return withRolePositionLock(role.guild, async () => {
+    const referenceRole = await getRoleCategoryReference(role.guild, guildConfig);
+    if (!referenceRole || !role.editable || referenceRole.position <= 1) return false;
+    try {
+      await role.setPosition(referenceRole.position - 1);
+      return true;
+    } catch (error) {
+      console.warn(`[PrivateRole] تعذر وضع الرول ${role.id} تحت الرول الرئيسي ${referenceRole.id}:`, error.message);
+      return false;
+    }
+  });
 }
 
 async function buildTopRolesEmbed(guild, guildConfig) {
@@ -959,6 +1042,28 @@ function startTopSchedule(guild, channel, messageId) {
   }, 180000);
 
   activeTopSchedules.set(guild.id, interval);
+}
+
+function startRolePlacementSchedule(guild) {
+  if (!guild) return;
+  const existing = activeRolePlacementSchedules.get(guild.id);
+  if (existing) clearInterval(existing);
+
+  const reconcile = () => {
+    reconcileSpecialRolePlacement(guild).catch(error => {
+      console.error(`[PrivateRole] فشل فحص مواضع الرولات في السيرفر ${guild.id}:`, error);
+    });
+  };
+  reconcile();
+  const interval = setInterval(reconcile, 5 * 60 * 1000);
+  interval.unref?.();
+  activeRolePlacementSchedules.set(guild.id, interval);
+}
+
+function stopRolePlacementSchedule(guildId) {
+  const interval = activeRolePlacementSchedules.get(guildId);
+  if (interval) clearInterval(interval);
+  activeRolePlacementSchedules.delete(guildId);
 }
 
 function startPanelCleanup(guild, channelId, keepMessageId) {
@@ -1485,6 +1590,7 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
     }
     const roleId = interaction.values[0];
     updateGuildConfig(interaction.guild.id, { roleCategoryId: roleId });
+    startRolePlacementSchedule(interaction.guild);
     await interaction.update({
       content: `✅ تم ضبط ترتيب الرولات الجديدة تحت <@&${roleId}>.`,
       components: []
@@ -1503,6 +1609,7 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       return;
     }
     updateGuildConfig(interaction.guild.id, { roleCategoryId: null });
+    stopRolePlacementSchedule(interaction.guild.id);
     await interaction.update({ content: '✅ تم إلغاء ترتيب الرولات الجديدة.', components: [] });
     return;
   }
@@ -1510,7 +1617,7 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
   if (interaction.customId.startsWith('customroles_member_action_')) {
     const action = interaction.customId.replace('customroles_member_action_', '');
     if (action === 'info') {
-      const roleEntry = findRoleByOwner(interaction.guild.id, interaction.user.id);
+      const roleEntry = getValidOwnerRoleEntry(interaction.guild, interaction.user.id, interaction.user.id);
       if (!roleEntry) {
         await interaction.reply({ content: '❌ لا تملك رول خاص حالياً.', ephemeral: true });
         return;
@@ -2114,7 +2221,7 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
     if (existingRole) {
       const existingEntry = getDeletedRoleEntry(roleId);
       const ownerHasRole = existingEntry?.ownerId
-        ? findRoleByOwner(interaction.guild.id, existingEntry.ownerId)
+        ? getValidOwnerRoleEntry(interaction.guild, existingEntry.ownerId, interaction.user.id)
         : null;
       if (ownerHasRole) {
         await interaction.editReply({ content: '❌ مالك الرول لديه رول خاص بالفعل.', components: [] });
@@ -2147,8 +2254,19 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       await interaction.editReply({ content: '❌ تعذر استرجاع الرول.', components: [] });
       return;
     }
+    const restoreLockKey = `${interaction.guild.id}:${deletedEntry.ownerId || `role:${roleId}`}`;
+    if (pendingRoleApprovals.has(restoreLockKey)) {
+      await interaction.editReply({ content: '⚠️ يجري استرجاع رول لهذا المالك الآن؛ انتظر حتى ينتهي قبل إعادة المحاولة.', components: [] });
+      return;
+    }
+    pendingRoleApprovals.add(restoreLockKey);
+    try {
+    if (!getDeletedRoleEntry(roleId)) {
+      await interaction.editReply({ content: '⚠️ تمت معالجة استرجاع هذا الرول بالفعل.', components: [] });
+      return;
+    }
     const ownerHasRole = deletedEntry.ownerId
-      ? findRoleByOwner(interaction.guild.id, deletedEntry.ownerId)
+      ? getValidOwnerRoleEntry(interaction.guild, deletedEntry.ownerId, interaction.user.id)
       : null;
     if (ownerHasRole) {
       await interaction.editReply({ content: '❌ مالك الرول لديه رول خاص بالفعل.', components: [] });
@@ -2218,6 +2336,9 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       { name: 'الرول', value: `<@&${finalRole.id}>`, inline: true },
       { name: 'بواسطة', value: `<@${interaction.user.id}>`, inline: true }
     ]);
+    } finally {
+      pendingRoleApprovals.delete(restoreLockKey);
+    }
     return;
   }
 
@@ -2756,7 +2877,7 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       await interaction.followUp({ content: '**❌ الرول غير موجود في السيرفر.**', ephemeral: true });
       return;
     }
-    const existingOwnerRole = findRoleByOwner(interaction.guild.id, ownerId);
+    const existingOwnerRole = getValidOwnerRoleEntry(interaction.guild, ownerId, interaction.user.id);
     if (existingOwnerRole) {
       await interaction.followUp({ content: '**❌ هذا العضو يملك رول خاص بالفعل.**', ephemeral: true });
       return;
@@ -2835,7 +2956,7 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
         results.push(`❌ لم يتم تحديد مالك صالح للرول ${role.name}.`);
         continue;
       }
-      const existingOwnerRole = findRoleByOwner(interaction.guild.id, ownerId);
+      const existingOwnerRole = getValidOwnerRoleEntry(interaction.guild, ownerId, interaction.user.id);
       if (existingOwnerRole) {
         results.push(`❌ المالك <@${ownerId}> لديه رول خاص بالفعل.`);
         continue;
@@ -2985,9 +3106,10 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
 function restoreTopSchedules(client) {
   const configData = getConfigData();
   for (const [guildId, config] of Object.entries(configData)) {
-    if (!config.topEnabled || !config.topChannelId || !config.topMessageId) continue;
     const guild = client.guilds.cache.get(guildId);
     if (!guild) continue;
+    if (config.roleCategoryId) startRolePlacementSchedule(guild);
+    if (!config.topEnabled || !config.topChannelId || !config.topMessageId) continue;
     const channel = guild.channels.cache.get(config.topChannelId);
     if (!channel) continue;
     startTopSchedule(guild, channel, config.topMessageId);
