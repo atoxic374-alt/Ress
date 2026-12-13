@@ -18,6 +18,7 @@ const pendingPanelSetup = new Map();
 const pendingPanelTimeouts = new Map();
 const pendingBulkDeletes = new Map();
 const pendingRoleApprovals = new Set();
+const pendingRoleRequestSubmissions = new Set();
 const restoreSessions = new Map();
 const adminRolesPath = path.join(__dirname, '..', 'data', 'adminRoles.json');
 const roleGrantHistoryPath = path.join(__dirname, '..', 'data', 'roleGrantHistory.json');
@@ -2371,19 +2372,56 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       new ButtonBuilder().setCustomId(`customroles_request_reject_${interaction.user.id}`).setLabel('Reject?').setEmoji('<:emoji_39:1430334088924893275>').setStyle(ButtonStyle.Danger)
     );
 
-    const requestMessage = await requestChannel.send({ embeds: [embed], components: [row] });
-    const pendingRequests = { ...(guildConfig.pendingRoleRequests || {}) };
-    pendingRequests[interaction.user.id] = {
-      createdAt: Date.now(),
-      messageId: requestMessage.id,
-      channelId: requestChannel.id,
-      roleName,
-      roleColor: parsedColor || null,
-      maxMembers: parsedMaxMembers || null,
-      requesterRoleId: hasAdminRole ? (member.roles.cache.find(role => adminRoles.includes(role.id))?.id || null) : requesterAllowedRole.id
-    };
-    updateGuildConfig(interaction.guild.id, { pendingRoleRequests: pendingRequests });
-    await interaction.editReply({ content: '**✅ تم إرسال طلبك للمراجعة.**' });
+    const submissionKey = `${interaction.guild.id}:${interaction.user.id}`;
+    if (pendingRoleRequestSubmissions.has(submissionKey)) {
+      await interaction.editReply({ content: '⚠️ طلبك قيد الإرسال بالفعل، انتظر لحظات.' });
+      return;
+    }
+    pendingRoleRequestSubmissions.add(submissionKey);
+    let requestMessage = null;
+    let requestCommitted = false;
+    try {
+      const latestConfig = getGuildConfig(interaction.guild.id);
+      if (latestConfig.pendingRoleRequests?.[interaction.user.id]) {
+        await interaction.editReply({ content: '**⚠️ لديك طلب رول خاص قيد المراجعة بالفعل**.' });
+        return;
+      }
+
+      requestMessage = await requestChannel.send({ embeds: [embed], components: [row] });
+      const pendingRequests = { ...(latestConfig.pendingRoleRequests || {}) };
+      pendingRequests[interaction.user.id] = {
+        createdAt: Date.now(),
+        messageId: requestMessage.id,
+        channelId: requestChannel.id,
+        roleName,
+        roleColor: parsedColor || null,
+        maxMembers: parsedMaxMembers || null,
+        requesterRoleId: hasAdminRole ? (member.roles.cache.find(role => adminRoles.includes(role.id))?.id || null) : requesterAllowedRole.id
+      };
+      updateGuildConfig(interaction.guild.id, { pendingRoleRequests: pendingRequests });
+      requestCommitted = true;
+      await interaction.editReply({ content: '**✅ تم إرسال طلبك للمراجعة.**' });
+    } catch (error) {
+      console.error(`[PrivateRole] تعذر إنشاء طلب ${interaction.user.id}:`, error);
+      if (!requestCommitted && requestMessage) {
+        try {
+          const currentConfig = getGuildConfig(interaction.guild.id);
+          const currentRequests = { ...(currentConfig.pendingRoleRequests || {}) };
+          if (currentRequests[interaction.user.id]?.messageId === requestMessage.id) {
+            delete currentRequests[interaction.user.id];
+            updateGuildConfig(interaction.guild.id, { pendingRoleRequests: currentRequests });
+          }
+        } catch (cleanupError) {
+          console.error(`[PrivateRole] تعذر تنظيف سجل الطلب ${requestMessage.id}:`, cleanupError);
+        }
+        await requestMessage.delete().catch(deleteError => {
+          console.error(`[PrivateRole] تعذر حذف رسالة الطلب ${requestMessage.id} بعد فشل التسجيل:`, deleteError.message);
+        });
+      }
+      await interaction.editReply({ content: '❌ تعذر إرسال الطلب وحفظه. لم يتم اعتماد الطلب؛ حاول مجددًا.' }).catch(() => {});
+    } finally {
+      pendingRoleRequestSubmissions.delete(submissionKey);
+    }
     return;
   }
 
@@ -2410,6 +2448,12 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
     }
 
     pendingRoleApprovals.add(approvalKey);
+    let transactionRole = null;
+    let transactionMember = null;
+    let transactionRoleAssigned = false;
+    let transactionRoleRegistered = false;
+    let transactionUserId = userId;
+    let transactionPendingRequest = null;
 
     try {
     const member = await interaction.guild.members.fetch(userId).catch(() => null);
@@ -2424,6 +2468,8 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
 
     const latestConfig = getGuildConfig(interaction.guild.id);
     const pendingRequest = latestConfig.pendingRoleRequests?.[userId];
+    transactionMember = member;
+    transactionPendingRequest = pendingRequest;
     if (!pendingRequest) {
       await interaction.message.edit({ components: [] }).catch(() => {});
       if (acknowledged) {
@@ -2431,6 +2477,11 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       } else {
         await respondEphemeral(interaction, { content: '⚠️ هذا الطلب تمت معالجته مسبقاً.' });
       }
+      return;
+    }
+    if (pendingRequest.messageId && interaction.message?.id !== pendingRequest.messageId) {
+      await interaction.message.edit({ components: [] }).catch(() => {});
+      await interaction.editReply({ content: '⚠️ هذا الزر قديم ولا يطابق الطلب الحالي؛ لم يتم تنفيذ أي إجراء.' }).catch(() => {});
       return;
     }
 
@@ -2456,10 +2507,6 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
     const roleColor = pendingRequest?.roleColor || null;
     const roleMaxMembers = pendingRequest?.maxMembers || null;
 
-    const pendingRequests = { ...(latestConfig.pendingRoleRequests || {}) };
-    delete pendingRequests[userId];
-    updateGuildConfig(interaction.guild.id, { pendingRoleRequests: pendingRequests });
-
     const rolePayload = {
       name: roleName,
       permissions: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages],
@@ -2480,24 +2527,21 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       }
       return;
     }
+    transactionRole = role;
     const rolePositioned = await applyRoleCategoryPosition(role, getGuildConfig(interaction.guild.id));
 
-    const roleAddResult = await member.roles.add(role, 'منح رول خاص عبر الطلب').catch(() => null);
-    if (!roleAddResult) {
-      await role.delete('تعذر إسناد الرول لصاحب طلب Private Role').catch(deleteError => {
-        console.error(`[PrivateRole] تعذر حذف الرول غير المسند ${role.id}:`, deleteError.message);
-      });
-      const restoredPendingRequests = { ...(getGuildConfig(interaction.guild.id).pendingRoleRequests || {}) };
-      restoredPendingRequests[userId] = pendingRequest;
-      updateGuildConfig(interaction.guild.id, { pendingRoleRequests: restoredPendingRequests });
-      const assignmentError = '❌ فشل إسناد الرول للعضو؛ أُعيد الطلب للمراجعة. تحقق من Manage Roles وترتيب رول البوت ثم أعد المحاولة.';
-      if (acknowledged) {
-        await interaction.editReply({ content: assignmentError }).catch(() => {});
-      } else {
-        await respondEphemeral(interaction, { content: assignmentError });
-      }
-      return;
+    await member.roles.add(role, 'منح رول خاص عبر الطلب').catch(error => {
+      console.warn(`[PrivateRole] رد إضافة الرول ${role.id} غير مؤكد:`, error.message);
+      return null;
+    });
+    const verifiedMember = await interaction.guild.members.fetch({ user: userId, force: true }).catch(() => null);
+    if (!verifiedMember?.roles.cache.has(role.id)) {
+      // نتيجة الإضافة قد تكون ملتبسة؛ rollback يحاول سحب الرول ثم يحذف الرول المنشأ.
+      transactionRoleAssigned = true;
+      throw new Error('لم يؤكد Discord وجود الرول ضمن أدوار العضو بعد الإضافة.');
     }
+    transactionMember = verifiedMember;
+    transactionRoleAssigned = true;
 
     addRoleEntry(role.id, {
       roleId: role.id,
@@ -2518,6 +2562,11 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
         }
       }
     });
+    transactionRoleRegistered = true;
+
+    const pendingRequests = { ...(getGuildConfig(interaction.guild.id).pendingRoleRequests || {}) };
+    delete pendingRequests[userId];
+    updateGuildConfig(interaction.guild.id, { pendingRoleRequests: pendingRequests });
 
     const guildConfig = getGuildConfig(interaction.guild.id);
     const cooldowns = { ...(guildConfig.requestCooldowns || {}) };
@@ -2540,6 +2589,51 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
     } else {
       await respondEphemeral(interaction, { content: `✅ المسؤول الموافق : <@${interaction.user.id}>${rolePositioned ? '' : '\n⚠️ أُسند الرول للعضو، لكن تعذر نقله تحت رول التصنيف. تحقق من ترتيب رول البوت وصلاحية Manage Roles.'}` });
     }
+    } catch (error) {
+      console.error(`[PrivateRole] فشلت معاملة إنشاء طلب ${transactionUserId}:`, error);
+      let rollbackFailed = false;
+
+      if (transactionRole) {
+        if (transactionRoleRegistered) {
+          try {
+            deleteRoleEntry(transactionRole.id, interaction.user.id);
+            removeDeletedRoleEntry(transactionRole.id);
+          } catch (cleanupError) {
+            rollbackFailed = true;
+            console.error(`[PrivateRole] تعذر تنظيف سجل الرول ${transactionRole.id}:`, cleanupError);
+          }
+        }
+        if (transactionRoleAssigned && transactionMember) {
+          await transactionMember.roles.remove(transactionRole, 'تراجع عن معاملة Private Role غير مكتملة').catch(removeError => {
+            rollbackFailed = true;
+            console.error(`[PrivateRole] تعذر سحب الرول ${transactionRole.id} أثناء التراجع:`, removeError.message);
+          });
+        }
+        await transactionRole.delete('تراجع عن معاملة Private Role غير مكتملة').catch(deleteError => {
+          rollbackFailed = true;
+          console.error(`[PrivateRole] تعذر حذف الرول ${transactionRole.id} أثناء التراجع:`, deleteError.message);
+        });
+      }
+
+      if (transactionPendingRequest && transactionUserId) {
+        try {
+          const restoredRequests = { ...(getGuildConfig(interaction.guild.id).pendingRoleRequests || {}) };
+          restoredRequests[transactionUserId] = transactionPendingRequest;
+          updateGuildConfig(interaction.guild.id, { pendingRoleRequests: restoredRequests });
+        } catch (restoreError) {
+          rollbackFailed = true;
+          console.error(`[PrivateRole] تعذر استعادة الطلب ${transactionUserId}:`, restoreError);
+        }
+      }
+
+      const failureMessage = rollbackFailed
+        ? `❌ تعثرت الموافقة ولم يكتمل التراجع. راجع سجل البوت فورًا.${transactionRole ? ` الرول المتأثر: <@&${transactionRole.id}>` : ''}`
+        : '❌ تعثرت الموافقة وتم التراجع عن خطواتها؛ بقي الطلب لإعادة المحاولة. تحقق من صلاحيات البوت ثم أعد المحاولة.';
+      if (acknowledged) {
+        await interaction.editReply({ content: failureMessage }).catch(() => {});
+      } else {
+        await respondEphemeral(interaction, { content: failureMessage });
+      }
     } finally {
       pendingRoleApprovals.delete(approvalKey);
     }
@@ -2552,7 +2646,7 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       return;
     }
     const modal = new ModalBuilder()
-      .setCustomId(`customroles_reject_modal_${interaction.customId.split('_')[3]}`)
+      .setCustomId(`customroles_reject_modal_${interaction.customId.split('_')[3]}_${interaction.message.id}`)
       .setTitle('سبب الرفض');
 
     const reasonInput = new TextInputBuilder()
@@ -2571,7 +2665,9 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       await interaction.reply({ content: '❌ لا تملك صلاحية.', ephemeral: true });
       return;
     }
-    const userId = interaction.customId.split('_')[3];
+    const modalParts = interaction.customId.split('_');
+    const userId = modalParts[3];
+    const sourceMessageId = modalParts[4];
     const approvalKey = `${interaction.guild.id}:${userId}`;
     if (pendingRoleApprovals.has(approvalKey)) {
       await interaction.reply({ content: '⚠️ هذا الطلب قيد المعالجة الآن. انتظر انتهاء العملية قبل إعادة المحاولة.', ephemeral: true }).catch(() => {});
@@ -2583,8 +2679,9 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       const reason = interaction.fields.getTextInputValue('reject_reason');
       const guildConfig = getGuildConfig(interaction.guild.id);
       const pendingRequests = { ...(guildConfig.pendingRoleRequests || {}) };
-      if (!pendingRequests[userId]) {
-        await interaction.editReply({ content: '⚠️ هذا الطلب تمت معالجته مسبقاً أو لم يعد موجوداً.' });
+      const currentRequest = pendingRequests[userId];
+      if (!currentRequest || (sourceMessageId && currentRequest.messageId !== sourceMessageId)) {
+        await interaction.editReply({ content: '⚠️ هذا النموذج قديم أو تمت معالجة الطلب؛ لم يتم رفض أي طلب جديد.' });
         return;
       }
       delete pendingRequests[userId];
