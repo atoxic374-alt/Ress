@@ -535,36 +535,6 @@ async function persistCompletedRoomMarker(request, channel) {
     });
 }
 
-// حذف جميع رسائل قناة لوحة setroom، بما فيها رسائل الأعضاء، قبل إعادة النشر.
-// الحذف الفردي مقصود حتى يشمل الرسائل الأقدم من 14 يومًا أيضًا.
-async function deleteAllChannelMessages(channel) {
-    let before;
-    let deletedCount = 0;
-    let previousOldestId = null;
-
-    while (true) {
-        const fetchOptions = { limit: 100 };
-        if (before) fetchOptions.before = before;
-        const batch = await channel.messages.fetch(fetchOptions);
-        if (!batch.size) break;
-
-        const messages = [...batch.values()];
-        for (let index = 0; index < messages.length; index += 5) {
-            const results = await Promise.allSettled(
-                messages.slice(index, index + 5).map(message => message.delete())
-            );
-            deletedCount += results.filter(result => result.status === 'fulfilled').length;
-        }
-
-        const oldestId = messages[messages.length - 1]?.id;
-        if (!oldestId || oldestId === previousOldestId || batch.size < 100) break;
-        previousOldestId = oldestId;
-        before = oldestId;
-    }
-
-    return deletedCount;
-}
-
 // إعادة إرسال setup embed - مبسط بدون كولداون
 async function resendSetupEmbed(guildId, client) {
     try {
@@ -592,9 +562,7 @@ async function resendSetupEmbed(guildId, client) {
             return false;
         }
 
-        // عند إعادة النشر يجب تنظيف القناة بالكامل، وليس رسالة البوت فقط.
-        const deletedCount = await deleteAllChannelMessages(embedChannel);
-        console.log(`🗑️ تم حذف ${deletedCount} رسالة من قناة setroom قبل إعادة النشر`);
+        // Preserve user messages; this path is for restoring the bot's panel only.
         const newMessage = await sendSetupMessage(embedChannel, guild, guildConfig);
 
         // تحديث معلومات الرسالة
@@ -752,13 +720,12 @@ function startRoomScheduleRecoverySweep(client) {
     roomScheduleRecoveryTimer.unref?.();
 }
 
-// نظام فحص دوري مستمر - تم إيقافه لأن النظام يعتمد على الحذف التلقائي كل 3 دقائق
+// النظام المستمر القديم غير مطلوب؛ توجد مصالحة دورية محدودة وفق إعداد كل سيرفر.
 function startContinuousSetupEmbedCheck(client) {
-    // تم إيقاف هذه الدالة - النظام الآن يعتمد على الحذف التلقائي كل 3 دقائق
-    console.log('ℹ️ نظام الفحص الدوري المستمر معطل - يعتمد على الحذف التلقائي كل 3 دقائق');
+    console.log('ℹ️ فحص setroom المستمر القديم معطل؛ تعمل المصالحة الدورية المحدودة.');
 }
 
-// التحقق من لوحة السيتب واستعادتها فقط عند فقدها؛ عند الاستعادة تُحذف القناة بالكامل ثم تُرسل اللوحة من جديد.
+// التحقق من لوحة السيتب واستعادتها فقط عند فقدها دون حذف رسائل القناة.
 async function deleteAndSendEmbed(client) {
     if (setupRefreshPromise) return setupRefreshPromise;
     setupRefreshPromise = (async () => {
@@ -782,12 +749,11 @@ async function deleteAndSendEmbed(client) {
                             console.warn(`⚠️ لوحة setroom المتتبعة مفقودة في ${guildId}؛ ستتم استعادتها.`);
                         }
                     }
-                    // نفس مسار إعادة النشر: حذف كل الرسائل ثم إرسال لوحة setroom الجديدة.
                     const restored = await resendSetupEmbed(guildId, client);
                     if (restored) {
-                        console.log(`✅ تم حذف رسائل القناة وإرسال لوحة setroom الجديدة في ${guildId}`);
+                        console.log(`✅ تمت استعادة لوحة setroom في ${guildId} دون حذف رسائل القناة`);
                     } else {
-                        console.error(`❌ تعذر حذف رسائل القناة أو إرسال لوحة setroom الجديدة في ${guildId}`);
+                        console.error(`❌ تعذر استعادة لوحة setroom في ${guildId}`);
                     }
                 } catch (channelError) {
                     console.error(`خطأ في تحديث قناة السيتب في ${guildId}:`, channelError?.stack || channelError);
@@ -816,20 +782,37 @@ async function runScheduledSetupCleanup(client) {
 
         setupCleanupInProgress.add(guildId);
         try {
-            // هذا المسار ينظف كل رسائل القناة، ثم يرسل لوحة setroom من جديد.
-            const cleaned = await resendSetupEmbed(guildId, client);
-            // حدد وقت المحاولة حتى لا تعاد المحاولة كل دقيقة عند إعداد قناة غير صالح.
-            setupCleanupLastRun.set(guildId, Date.now());
-            if (cleaned) console.log(`✅ اكتملت دورة تحديث لوحة setroom للسيرفر ${guildId}`);
+            const trackedMessage = setupEmbedMessages.get(guildId);
+            let panelDefinitelyMissing = !trackedMessage?.messageId || trackedMessage.channelId !== guildConfig.embedChannelId;
+            if (trackedMessage?.channelId === guildConfig.embedChannelId && trackedMessage.messageId) {
+                const channel = await fetchChannelOrNull(client.channels, trackedMessage.channelId);
+                if (!channel || channel.guild?.id !== guildId || channel.type !== ChannelType.GuildText) {
+                    console.warn(`⚠️ قناة setroom غير متاحة في ${guildId}؛ تم تأجيل فحص اللوحة.`);
+                } else {
+                    try {
+                        await channel.messages.fetch(trackedMessage.messageId);
+                    } catch (error) {
+                        if (getDiscordErrorCode(error) === 10008 || Number(error?.status) === 404) panelDefinitelyMissing = true;
+                        else throw error;
+                    }
+                }
+            }
+            // The configured interval is an integrity check, not a reason to
+            // delete/rebuild a valid panel (or other messages in that channel).
+            if (panelDefinitelyMissing) {
+                const restored = await resendSetupEmbed(guildId, client);
+                if (restored) console.log(`✅ تمت استعادة لوحة setroom المفقودة في السيرفر ${guildId}`);
+            }
         } catch (error) {
             console.error(`❌ فشل التنظيف الدوري لقناة setroom في ${guildId}:`, error?.stack || error);
         } finally {
+            setupCleanupLastRun.set(guildId, Date.now());
             setupCleanupInProgress.delete(guildId);
         }
     }
 }
 
-// نظام حذف تلقائي فعلي لجميع الرسائل في قناة السيتب، افتراضيًا كل 3 دقائق.
+// يتحقق دوريًا من وجود لوحة setroom ويستعيدها عند فقدها دون حذف رسائل القناة.
 function startAutoMessageDeletion(client) {
     if (setupCleanupTimer) return;
 
@@ -851,7 +834,7 @@ function startAutoMessageDeletion(client) {
     }, 60_000);
     setupCleanupTimer.unref?.();
 
-    console.log('✅ تم تشغيل التنظيف الدوري لقنوات setroom؛ الإعداد الافتراضي كل 3 دقائق ويمكن تغييره من setroom > كولداون');
+    console.log('✅ تم تشغيل فحص لوحات setroom الدوري؛ يمكن تغيير فترته من setroom > كولداون');
 }
 
 // استعادة الإيموجي للرسائل الموجودة في الرومات النشطة
@@ -1021,7 +1004,7 @@ function applyRoomReactions(message, emojis = []) {
 let setupEmbedMessages = loadSetupEmbedMessages();
 
 // دالة مساعدة لإرسال رسالة Setup حسب إعدادات الإيمبد
-async function sendSetupMessage(channel, guild, guildConfig) {
+async function sendSetupMessage(channel, guild, guildConfig, existingMessage = null) {
     // guild.fetch() لا يضمن أن تكون الرولات موجودة في الكاش، خصوصاً بعد إعادة تشغيل البوت.
     // تحميلها قبل بناء المنيو والصورة يمنع اختفاء الألوان بعد الحفظ والتعيين.
     await guild.roles.fetch().catch(error => {
@@ -1154,7 +1137,9 @@ async function sendSetupMessage(channel, guild, guildConfig) {
         }
     }
     
-    const newMessage = await channel.send(messageOptions);
+    const newMessage = existingMessage?.editable
+        ? await existingMessage.edit(messageOptions)
+        : await channel.send(messageOptions);
     
     // حذف الصورة المؤقتة بعد تأخير للتأكد من اكتمال الإرسال
     if (mergedImagePath && fs.existsSync(mergedImagePath)) {
@@ -4690,10 +4675,7 @@ async function updateSetupEmbed(guildId, client) {
             return;
         }
 
-        // إعادة النشر تنظف القناة بالكامل، بما فيها رسائل الأعضاء، حسب إعداد setroom.
-        const deletedCount = await deleteAllChannelMessages(embedChannel);
-        console.log(`🗑️ تم حذف ${deletedCount} رسالة من قناة setroom قبل تحديث اللوحة`);
-        const newMessage = await sendSetupMessage(embedChannel, guild, guildConfig);
+        const newMessage = await sendSetupMessage(embedChannel, guild, guildConfig, existingMessage);
         
         // تحديث معلومات الرسالة
         setupEmbedMessages.set(guildId, {

@@ -45,6 +45,8 @@ const pointsPath = path.join(dataDir, 'points.json');
 const ticketSearchSessions = new Map();
 const pointsAdjustSessions = new Map();
 const memberFetchInFlight = new Map();
+const ticketChannelStatusCache = new Map();
+const ticketChannelStatusInFlight = new Map();
 const ticketFeedbackSessions = new Map();
 const feedbackPromptSessions = new Map();
 const botOwnersCache = new Set();
@@ -2472,60 +2474,70 @@ function countOpenMemberTickets(tickets, userId) {
   return Object.values(tickets).filter((t) => isTicketOpenForFlow(t) && t.memberId === userId).length;
 }
 
-async function isTicketChannelDefinitelyMissing(guild, channelId) {
-  if (!guild?.channels?.fetch || !channelId) return false;
-  let timer;
-  const result = await Promise.race([
-    guild.channels.fetch(channelId)
-      .then(() => ({ type: 'found' }))
-      .catch((error) => ({ type: 'error', code: error?.code })),
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ type: 'timeout' }), 1200);
-    })
-  ]);
-  clearTimeout(timer);
-  // Only a definitive Unknown Channel response may clean up persisted data.
-  // Timeouts, rate limits and network errors are not proof that it was deleted.
-  return result?.type === 'error' && [10003, 10004].includes(Number(result.code));
+async function getTicketChannelStatus(guild, channelId) {
+  if (!guild?.channels?.fetch || !channelId) return 'unknown';
+  if (guild.channels.cache?.has(channelId)) return 'present';
+  const key = `${guild.id}:${channelId}`;
+  const cached = ticketChannelStatusCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.status;
+  if (ticketChannelStatusInFlight.has(key)) return ticketChannelStatusInFlight.get(key);
+
+  const request = (async () => {
+    let timer;
+    try {
+      const result = await Promise.race([
+        guild.channels.fetch(channelId)
+          .then((channel) => ({ type: 'found', channel }))
+          .catch((error) => ({ type: 'error', code: Number(error?.code ?? error?.rawError?.code) })),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ type: 'timeout' }), 1200);
+        })
+      ]);
+      if (result.type === 'found' && result.channel) {
+        ticketChannelStatusCache.set(key, { status: 'present', expiresAt: Date.now() + 15000 });
+        return 'present';
+      }
+      // Only an explicit Unknown Channel is safe to treat as deleted.
+      if (result.type === 'error' && [10003, 10004].includes(result.code)) {
+        ticketChannelStatusCache.set(key, { status: 'missing', expiresAt: Date.now() + 120000 });
+        return 'missing';
+      }
+      return 'unknown';
+    } finally {
+      clearTimeout(timer);
+    }
+  })().finally(() => ticketChannelStatusInFlight.delete(key));
+  ticketChannelStatusInFlight.set(key, request);
+  if (ticketChannelStatusCache.size > 5000) {
+    const now = Date.now();
+    for (const [cacheKey, value] of ticketChannelStatusCache) {
+      if (value.expiresAt <= now) ticketChannelStatusCache.delete(cacheKey);
+    }
+  }
+  return request;
 }
 
-async function isTicketChannelConfirmedPresent(guild, channelId) {
-  if (!guild?.channels?.fetch || !channelId) return false;
-  if (guild.channels.cache?.has(channelId)) return true;
-  let timer;
-  const result = await Promise.race([
-    guild.channels.fetch(channelId)
-      .then((channel) => ({ type: 'found', channel }))
-      .catch((error) => ({ type: 'error', code: error?.code })),
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ type: 'timeout' }), 1200);
-    })
-  ]);
-  clearTimeout(timer);
-  return result?.type === 'found' && Boolean(result.channel);
+async function countTicketChannelsSafe(guild, tickets, matches) {
+  const candidates = Object.entries(tickets || {}).filter(([, ticket]) => isTicketOpenForFlow(ticket) && matches(ticket));
+  let count = 0;
+  let changed = false;
+  for (let index = 0; index < candidates.length; index += 4) {
+    await Promise.all(candidates.slice(index, index + 4).map(async ([channelId, ticket]) => {
+      const status = await getTicketChannelStatus(guild, channelId);
+      if (status === 'present') count += 1;
+      if (status === 'missing') {
+        ticket.status = 'closed';
+        ticket.deletedChannel = true;
+        ticket.claimedBy = null;
+        changed = true;
+      }
+    }));
+  }
+  return { count, changed };
 }
 
 async function countOpenMemberTicketsSafe(guild, tickets, userId) {
-  let changed = false;
-  let count = 0;
-  for (const [channelId, ticket] of Object.entries(tickets || {})) {
-    if (!isTicketOpenForFlow(ticket) || ticket.memberId !== userId) continue;
-    const cached = guild?.channels?.cache?.get(channelId);
-    if (cached) {
-      count += 1;
-      continue;
-    }
-    const definitelyMissing = await isTicketChannelDefinitelyMissing(guild, channelId);
-    if (definitelyMissing) {
-      ticket.status = 'closed';
-      ticket.deletedChannel = true;
-      ticket.claimedBy = null;
-      changed = true;
-      continue;
-    }
-    if (await isTicketChannelConfirmedPresent(guild, channelId)) count += 1;
-  }
-  return { count, changed };
+  return countTicketChannelsSafe(guild, tickets, (ticket) => ticket.memberId === userId);
 }
 
 function countPendingMemberRequests(pendingRequests, userId) {
@@ -2547,26 +2559,7 @@ function countClaimedByAdmin(tickets, adminId) {
 }
 
 async function countClaimedByAdminSafe(guild, tickets, adminId) {
-  let changed = false;
-  let count = 0;
-  for (const [channelId, ticket] of Object.entries(tickets || {})) {
-    if (!isTicketOpenForFlow(ticket) || ticket.claimedBy !== adminId) continue;
-    const cached = guild?.channels?.cache?.get(channelId);
-    if (cached) {
-      count += 1;
-      continue;
-    }
-    const definitelyMissing = await isTicketChannelDefinitelyMissing(guild, channelId);
-    if (definitelyMissing) {
-      ticket.status = 'closed';
-      ticket.deletedChannel = true;
-      ticket.claimedBy = null;
-      changed = true;
-      continue;
-    }
-    if (await isTicketChannelConfirmedPresent(guild, channelId)) count += 1;
-  }
-  return { count, changed };
+  return countTicketChannelsSafe(guild, tickets, (ticket) => ticket.claimedBy === adminId);
 }
 
 function prunePendingRequests(pendingRequests, config = null) {
@@ -7914,18 +7907,14 @@ function registerHandlers(client) {
         }
 
         if (interaction.isStringSelectMenu() && id.startsWith('ticket_open_menu_')) {
-          const raw = id.replace('ticket_open_menu_', '');
-          const rawParts = raw.split('_');
-          const guildId = rawParts[0];
-          const panelId = rawParts.length > 1 ? rawParts.slice(1).join('_') : 'default';
-          const value = interaction.values?.[0] || 'reason_0';
-          const reasonKey = value.replace('reason_', '');
-          await handleOpenWithReasonModal(interaction, guildId, panelId, reasonKey, client);
-          const { config } = getPanelData(guildId, panelId || 'default');
-          if (interaction.message?.editable) {
-            await interaction.message.edit({ components: createReasonComponents(config, guildId, panelId || 'default') }).catch((error) => logSilentError('suppressed', error));
-          }
-          return;
+            const raw = id.replace('ticket_open_menu_', '');
+            const rawParts = raw.split('_');
+            const guildId = rawParts[0];
+            const panelId = rawParts.length > 1 ? rawParts.slice(1).join('_') : 'default';
+            const value = interaction.values?.[0] || 'reason_0';
+            const reasonKey = value.replace('reason_', '');
+            await handleOpenWithReasonModal(interaction, guildId, panelId, reasonKey, client);
+            return;
         }
 
         if (id.startsWith('ticket_claimreq_')) {

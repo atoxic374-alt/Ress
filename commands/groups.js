@@ -15,6 +15,7 @@ const pendingGroupEmoji = new Map();
 const orphanCleanupNextAt = new Map();
 const pendingGroupRoleColorUpdates = new Map();
 const threadReconcileTimers = new Map();
+const threadRestoreBlockedUntil = new Map();
 function safe(s, n=100) { return String(s||'').replace(/[\u0000-\u001f]/g,'').slice(0,n); }
 function normalizeGroupAvatar(value) {
   const input = String(value || '').trim();
@@ -528,11 +529,30 @@ async function restoreThreadMember(thread, userId) {
   // An archived thread is an intentional Discord state. Do not silently
   // unarchive it while a periodic reconciliation is running.
   if (thread.archived) return false;
+  const restoreKey = `${thread.id}:${String(userId)}`;
+  const blockedUntil = Number(threadRestoreBlockedUntil.get(restoreKey) || 0);
+  if (blockedUntil > Date.now()) return false;
+  if (blockedUntil) threadRestoreBlockedUntil.delete(restoreKey);
   try {
     await withDiscordRetry(() => thread.members.add(String(userId)), 3);
+    threadRestoreBlockedUntil.delete(restoreKey);
     return true;
   }
-  catch (error) { console.error('[groups] failed to restore thread member:', thread.id, userId, error?.message || error); return false; }
+  catch (error) {
+    const code = Number(error?.code ?? error?.rawError?.code);
+    const status = Number(error?.status ?? error?.statusCode);
+    if ([10003, 50001].includes(code) || status === 403 || status === 404) {
+      // Missing access / deleted thread is not fixed by retrying every reconcile pass.
+      // Recheck periodically so a permission repair can take effect without a restart.
+      threadRestoreBlockedUntil.set(restoreKey, Date.now() + 15 * 60 * 1000);
+      if (threadRestoreBlockedUntil.size > 5000) {
+        const now = Date.now();
+        for (const [key, until] of threadRestoreBlockedUntil) if (until <= now) threadRestoreBlockedUntil.delete(key);
+      }
+    }
+    console.error('[groups] failed to restore thread member:', thread.id, userId, error?.message || error);
+    return false;
+  }
 }
 
 async function syncGroupThreadMembers(guild, group, thread, role = null) {

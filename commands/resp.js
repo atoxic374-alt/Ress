@@ -24,6 +24,7 @@ const { isOwnerMember } = require('../utils/ownersStore');
 
 // نظام الكولداون
 const applyCooldowns = new Map();
+const failedRespImageUrls = new Map();
 const DEFAULT_COOLDOWN_TIME = 30 * 60 * 1000; // 30 دقيقة بالملي ثانية
 
 const DATA_FILES = {
@@ -421,6 +422,10 @@ async function createImageAttachment(url) {
     try {
         const normalizedUrl = normalizeImageUrl(url);
         const candidateUrls = [...new Set([normalizedUrl, url].filter(Boolean))];
+        const cacheKey = normalizedUrl || candidateUrls[0];
+        const failedUntil = Number(failedRespImageUrls.get(cacheKey) || 0);
+        if (failedUntil > Date.now()) return null;
+        if (failedUntil) failedRespImageUrls.delete(cacheKey);
         let response = null;
         let parsedUrl = null;
         let lastError = null;
@@ -494,6 +499,16 @@ async function createImageAttachment(url) {
         const fileName = getImageNameFromUrl(parsedUrl.toString());
         return new AttachmentBuilder(Buffer.from(response.data), { name: fileName });
     } catch (error) {
+        const normalizedUrl = normalizeImageUrl(url);
+        if (Number(error?.response?.status) === 404 && normalizedUrl) {
+            failedRespImageUrls.set(normalizedUrl, Date.now() + 60 * 60 * 1000);
+            if (failedRespImageUrls.size > 1000) {
+                const now = Date.now();
+                for (const [key, expiresAt] of failedRespImageUrls) {
+                    if (expiresAt <= now) failedRespImageUrls.delete(key);
+                }
+            }
+        }
         console.log(`⚠️ تعذر تحميل صورة المسؤوليات كرابط مرفق: ${error.message}`);
         return null;
     }
