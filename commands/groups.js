@@ -708,18 +708,30 @@ async function restoreGroupRole(guild, group, forceMissing = false) {
   if (role) return { role, group };
   const settings = await gm.getSettings(guild.id);
   role = await withDiscordRetry(() => guild.roles.create({ name: String(group.name || 'Group').slice(0, 100), color: /^#[0-9a-f]{6}$/i.test(group.color || '') ? group.color : undefined, reason: 'Restore deleted managed group role' }));
-  if (settings.mainRoleId) {
-    const mainRole = guild.roles.cache.get(settings.mainRoleId) || await guild.roles.fetch(settings.mainRoleId).catch(() => null);
-    if (mainRole) await role.setPosition(Math.max(1, mainRole.position - 1), 'Restore managed group role position').catch(() => {});
+  try {
+    if (settings.mainRoleId) {
+      const mainRole = await guild.roles.fetch(settings.mainRoleId).catch(() => null);
+      if (!mainRole || mainRole.id === guild.id || mainRole.position < 2) throw new Error('MAIN_ROLE_INVALID');
+      await withDiscordRetry(() => role.setPosition(Math.max(1, mainRole.position - 1), 'Restore managed group role position'));
+      const [freshRole, freshMainRole] = await Promise.all([
+        guild.roles.fetch(role.id),
+        guild.roles.fetch(mainRole.id)
+      ]);
+      if (!freshRole || !freshMainRole || freshRole.position >= freshMainRole.position) throw new Error('GROUP_ROLE_POSITION_NOT_CONFIRMED');
+      role = freshRole;
+    }
+    const updated = await gm.updateGroup(guild.id, group.id, { role_id: role.id, status: 'active', updated_at: Date.now() }, null);
+    return { role, group: updated || { ...group, role_id: role.id, status: 'active' } };
+  } catch (error) {
+    await role.delete('Rollback failed managed group role restoration').catch(() => {});
+    throw error;
   }
-  const updated = await gm.updateGroup(guild.id, group.id, { role_id: role.id, status: 'active', updated_at: Date.now() }, null);
-  return { role, group: updated || { ...group, role_id: role.id, status: 'active' } };
 }
 
 function groupChannelOverwrites(guild, roleId) {
   return [
     { id: guild.roles.everyone.id, deny: ['ViewChannel'] },
-    { id: roleId, allow: GROUP_TEXT_ACCESS.concat(GROUP_VOICE_ACCESS) }
+    { id: roleId, allow: GROUP_TEXT_ACCESS }
   ];
 }
 const GROUP_TEXT_ACCESS = ['ViewChannel', 'SendMessages', 'SendMessagesInThreads', 'ReadMessageHistory', 'AddReactions', 'AttachFiles', 'EmbedLinks', 'UseExternalEmojis', 'UseExternalStickers'];
@@ -745,9 +757,13 @@ async function restoreGroupResources(guild, sourceGroup, trigger = 'resource_del
     group = roleResult.group;
     const settings = await gm.getSettings(guild.id);
     const patch = { status: 'active', updated_at: Date.now() };
-    let text = group.text_channel_id && (guild.channels.cache.get(group.text_channel_id) || await guild.channels.fetch(group.text_channel_id).catch(() => null));
-    let voice = group.voice_channel_id && (guild.channels.cache.get(group.voice_channel_id) || await guild.channels.fetch(group.voice_channel_id).catch(() => null));
-    let thread = group.thread_id && (guild.channels.cache.get(group.thread_id) || await guild.channels.fetch(group.thread_id).catch(() => null));
+    let text, voice, thread;
+    const fetchChannel = id => id && (guild.channels.cache.get(String(id)) || guild.channels.fetch(String(id)).catch(() => null));
+    [text, voice, thread] = await Promise.all([
+      fetchChannel(group.text_channel_id),
+      fetchChannel(group.voice_channel_id),
+      fetchChannel(group.thread_id)
+    ]);
     if (!text || text.type !== ChannelType.GuildText) {
       text = settings.chatMode === 'threads' ? await findSharedGroupChat(guild, settings) : null;
       if (!text && settings.chatMode === 'threads') throw new Error('SHARED_GROUP_CHAT_UNAVAILABLE');
@@ -756,11 +772,11 @@ async function restoreGroupResources(guild, sourceGroup, trigger = 'resource_del
       thread = null;
       if (settings.chatMode === 'threads') await text.permissionOverwrites.edit(roleResult.role.id, {
         ViewChannel: true, SendMessages: true, SendMessagesInThreads: true, ReadMessageHistory: true
-      }, { reason: 'Restore managed group role in shared group chat' }).catch(() => {});
+      }, { reason: 'Restore managed group role in shared group chat' });
     } else {
       await text.permissionOverwrites.edit(roleResult.role.id, {
         ViewChannel: true, SendMessages: true, SendMessagesInThreads: true, ReadMessageHistory: true
-      }, { reason: 'Restore managed group text permissions' }).catch(() => {});
+      }, { reason: 'Restore managed group text permissions' });
     }
     if (settings.chatMode === 'threads') {
       if (!thread || !thread.isThread?.() || !thread.members) {
@@ -774,10 +790,10 @@ async function restoreGroupResources(guild, sourceGroup, trigger = 'resource_del
       voice = await withDiscordRetry(() => guild.channels.create({ name: String(group.name || 'Group').slice(0, 100), type: ChannelType.GuildVoice, parent: settings.voiceCategoryId || undefined, permissionOverwrites: groupVoiceOverwrites(guild, roleResult.role.id), reason: 'Restore deleted managed group voice channel' }));
       patch.voice_channel_id = voice.id;
     } else {
-      await voice.permissionOverwrites.edit(guild.roles.everyone.id, { ViewChannel: true, Connect: false }, { reason: 'Restore public voice visibility and deny public connect' }).catch(() => {});
+      await voice.permissionOverwrites.edit(guild.roles.everyone.id, { ViewChannel: true, Connect: false }, { reason: 'Restore public voice visibility and deny public connect' });
       await voice.permissionOverwrites.edit(roleResult.role.id, {
         ViewChannel: true, Connect: true, Speak: true, Stream: true, UseVAD: true
-      }, { reason: 'Restore managed group voice permissions' }).catch(() => {});
+      }, { reason: 'Restore managed group voice permissions' });
     }
     group = await gm.updateGroup(guild.id, group.id, { ...patch, sync_state: 'ready' }, null);
     const failedThreadMembers = [];
@@ -1404,15 +1420,6 @@ async function createFromModal(interaction) {
   if (!interaction.deferred && !interaction.replied) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const settings = await checkSystem(interaction);
   if (!settings) return;
-  await hydrateSetupReferences(interaction.guild, settings);
-  const missingSetup = await gm.validateConfig(interaction.guild, settings);
-  if (missingSetup.length) {
-    return reply(interaction, {
-      title: 'GROUP CREATION FAILED',
-      content: `تعذر إنشاء القروب بسبب الإعدادات أو صلاحيات البوت التالية:\n${missingSetup.map(setupIssueLabel).join('\n')}`,
-      allowedMentions: { parse: [] }
-    });
-  }
   const rawGroupName = interaction.fields.getTextInputValue('group_name');
   const groupName = safe(String(rawGroupName ?? ''), 80).trim();
   const ownerValue = interaction.fields.getTextInputValue('group_owner') || '';
@@ -1434,14 +1441,13 @@ async function createFromModal(interaction) {
       thread_owner_add: 'إضافة المالك إلى الثريد',
       thread_owner_verify: 'تأكيد عضوية المالك',
       text_channel_create: 'إنشاء روم القروب النصي',
-      text_channel_permissions: 'ضبط صلاحيات الروم النصي',
       voice_channel_create: 'إنشاء روم القروب الصوتي',
-      voice_channel_permissions: 'ضبط صلاحيات الروم الصوتي',
       resource_verification: 'التحقق النهائي من الموارد',
       database_commit: 'حفظ بيانات القروب',
       database_verify: 'تأكيد ربط الموارد بقاعدة البيانات'
     };
     let lastConfirmedStep = null;
+    let lastProgressEditAt = 0;
     group = await gm.createGroup(
       interaction.guild,
       { name: groupName, ownerId },
@@ -1449,13 +1455,16 @@ async function createFromModal(interaction) {
       async ({ stage, status }) => {
         const label = creationProgress[stage];
         if (!label) return;
-        if (status === 'completed') lastConfirmedStep = label;
-        const currentText = status === 'started'
-          ? `**الخطوة الحالية :** ${label}\n`
-          : `**تم التأكيد :** ${label}\n`;
-        const previousText = lastConfirmedStep && status === 'started'
-          ? `**آخر خطوة مكتملة :** ${lastConfirmedStep}\n`
-          : '';
+        if (status === 'completed') {
+          lastConfirmedStep = label;
+          return;
+        }
+        // Updating an interaction is a REST request; cap progress edits while
+        // keeping the current step useful instead of issuing two edits per stage.
+        if (Date.now() - lastProgressEditAt < 1200) return;
+        lastProgressEditAt = Date.now();
+        const currentText = `**الخطوة الحالية :** ${label}\n`;
+        const previousText = lastConfirmedStep ? `**آخر خطوة مكتملة :** ${lastConfirmedStep}\n` : '';
         await interaction.editReply(responsePayload({
           title: 'CREATING GROUP',
           content: `${previousText}${currentText}يتم التحقق من كل مورد قبل الانتقال للخطوة التالية.`,
@@ -1488,9 +1497,7 @@ async function createFromModal(interaction) {
       thread_owner_add: 'إضافة المالك إلى الثريد الخاص',
       thread_owner_verify: 'تأكيد عضوية المالك داخل الثريد',
       text_channel_create: 'إنشاء روم القروب النصي',
-      text_channel_permissions: 'ضبط صلاحيات روم القروب النصي',
       voice_channel_create: 'إنشاء روم القروب الصوتي',
-      voice_channel_permissions: 'ضبط صلاحيات روم القروب الصوتي',
       resource_verification: 'التحقق النهائي من موارد القروب',
       database_commit: 'حفظ القروب في قاعدة البيانات',
       database_verify: 'التحقق من ربط الموارد بقاعدة البيانات'
@@ -1504,41 +1511,49 @@ async function createFromModal(interaction) {
     return interaction.editReply(responsePayload({ title: 'GROUP CREATION FAILED', content: message, thumbnail: groupThumb(interaction.guild), allowedMentions: { parse: [] } }));
   }
 
-  await gm.logGroupEvent(interaction.guild, 'create', { groupId: group.id, name: group.name, ownerId: group.owner_id }, interaction.user.id).catch(() => null);
-  let musicResult = { ok: false, code: 'MUSIC_CHANNEL_NOT_CONFIGURED' };
-  if (settings.musicChannelId) {
-    const voiceChannel = await channelById(interaction.guild, group.voice_channel_id);
-    if (!voiceChannel) musicResult = { ok: false, code: 'MOVE_FAILED' };
-    else if (typeof tempVoice.ensureMusicBotInVoiceRoom !== 'function') musicResult = { ok: false, code: 'MOVE_FAILED' };
-    else {
-      try {
-        musicResult = await tempVoice.ensureMusicBotInVoiceRoom(interaction.guild, voiceChannel, {
-          musicChannelId: settings.musicChannelId,
-          reason: 'Move music bot to newly created group'
-        });
-      } catch (error) {
-        console.error('[groups] failed to move music bot after group creation:', error?.message || error);
-        musicResult = { ok: false, code: 'MOVE_FAILED' };
+  const createLogPromise = gm.logGroupEvent(interaction.guild, 'create', { groupId: group.id, name: group.name, ownerId: group.owner_id }, interaction.user.id).catch(() => null);
+  const musicPromise = (async () => {
+    let result = { ok: false, code: 'MUSIC_CHANNEL_NOT_CONFIGURED' };
+    if (settings.musicChannelId) {
+      const voiceChannel = await channelById(interaction.guild, group.voice_channel_id);
+      if (!voiceChannel || typeof tempVoice.ensureMusicBotInVoiceRoom !== 'function') result = { ok: false, code: 'MOVE_FAILED' };
+      else {
+        try {
+          result = await tempVoice.ensureMusicBotInVoiceRoom(interaction.guild, voiceChannel, {
+            musicChannelId: settings.musicChannelId,
+            reason: 'Move music bot to newly created group'
+          });
+        } catch (error) {
+          console.error('[groups] failed to move music bot after group creation:', error?.message || error);
+          result = { ok: false, code: 'MOVE_FAILED' };
+        }
       }
     }
-  }
-  await gm.logGroupEvent(interaction.guild, 'music', { groupId: group.id, ok: Boolean(musicResult?.ok), code: musicResult?.code || null }, interaction.user.id).catch(() => null);
-
-  const defaultChannel = await channelById(interaction.guild, group.thread_id || group.text_channel_id);
-  const configuredChannel = settings.memberControlChannelId ? await channelById(interaction.guild, settings.memberControlChannelId) : null;
+    await gm.logGroupEvent(interaction.guild, 'music', { groupId: group.id, ok: Boolean(result?.ok), code: result?.code || null }, interaction.user.id).catch(() => null);
+    return result;
+  })();
+  const [musicResult, defaultChannel, configuredChannel] = await Promise.all([
+    musicPromise,
+    channelById(interaction.guild, group.thread_id || group.text_channel_id),
+    settings.memberControlChannelId ? channelById(interaction.guild, settings.memberControlChannelId) : Promise.resolve(null),
+    createLogPromise
+  ]).then(([music, defaultRoom, configuredRoom]) => [music, defaultRoom, configuredRoom]);
   // Thread owner membership is added and verified inside gm.createGroup; do not
   // issue a second, silent add here after the transaction has already committed.
   const panelChannel = configuredChannel || defaultChannel;
-  let panelPublished = false;
-  if (panelChannel) {
-    try { panelPublished = Boolean(await sendGroupPanel(panelChannel, interaction.guild, group.id)); }
-    catch (error) { console.error('[groups] failed to publish group control panel:', error?.message || error); }
-  }
   const guideChannel = defaultChannel || panelChannel;
-  await sendGroupCommandGuide(guideChannel, group, settings).catch(error => {
-    console.error('[groups] failed to publish group command guide:', error?.message || error);
-    return null;
-  });
+  const [panelPublished] = await Promise.all([
+    panelChannel
+      ? sendGroupPanel(panelChannel, interaction.guild, group.id).then(Boolean).catch(error => {
+          console.error('[groups] failed to publish group control panel:', error?.message || error);
+          return false;
+        })
+      : Promise.resolve(false),
+    sendGroupCommandGuide(guideChannel, group, settings).catch(error => {
+      console.error('[groups] failed to publish group command guide:', error?.message || error);
+      return null;
+    })
+  ]);
 
   const panelNote = panelChannel && !panelPublished ? '\nتعذر نشر لوحة التحكم تلقائيًا؛ تحقق من صلاحيات البوت في القناة.' : '';
   const details = `${groupResourceSummary(group)}\n**Music :** ${musicResultMessage(musicResult)}${panelNote}`;
@@ -3166,7 +3181,11 @@ async function groupOperation(key, operation) {
   try { return await operation(); } finally { locks.delete(key); }
 }
 function invalidateGroupCaches(guildId) { activityCache.delete(String(guildId)); settingsCache.delete(String(guildId)); }
-async function channelById(guild, id) { return id ? guild.channels.fetch(String(id)).catch(() => null) : null; }
+async function channelById(guild, id) {
+  if (!id) return null;
+  const key = String(id);
+  return guild.channels.cache.get(key) || await guild.channels.fetch(key).catch(() => null);
+}
 async function reconcileFetch(collection, id) {
   if (!id) return { value: null, error: null };
   const cached = collection.cache.get(String(id));
@@ -3654,40 +3673,42 @@ function permissionOptions(flow) {
   return SAFE_PERMISSIONS[flow.scope].map(flag => ({ label: labels[flag] || flag, value: flag, description: `صلاحية ${labels[flag] || flag} داخل رومات القروب.` }));
 }
 async function validateImport(guild, flow, settings, includeMembers = false) {
-  const groups = (await gm.listGroups(guild.id, true)).filter(g => g.status !== 'deleted');
+  const [allGroups, role, owner, text, thread, voice] = await Promise.all([
+    gm.listGroups(guild.id, true),
+    flow.roleId ? guild.roles.fetch(flow.roleId).catch(() => null) : Promise.resolve(null),
+    flow.ownerId
+      ? guild.members.fetch({ user: String(flow.ownerId), force: true }).catch(() => guild.members.fetch(String(flow.ownerId)).catch(() => null))
+      : Promise.resolve(null),
+    flow.textId ? channelById(guild, flow.textId) : Promise.resolve(null),
+    flow.threadId ? channelById(guild, flow.threadId) : Promise.resolve(null),
+    flow.voiceId ? channelById(guild, flow.voiceId) : Promise.resolve(null),
+    includeMembers ? guild.members.fetch() : Promise.resolve(null)
+  ]);
+  const groups = allGroups.filter(g => g.status !== 'deleted');
   // In thread mode the parent text channel is deliberately shared by all
   // groups. Only the selected thread and voice channel must be exclusive;
   // treating the shared parent as an occupied asset rejects valid owners.
   const linkedIds = [flow.textId, flow.threadId, flow.voiceId]
     .filter(id => id && !(settings.chatMode === 'threads' && String(id) === String(flow.textId)));
   if (groups.some(g => (flow.roleId && String(g.role_id || '') === String(flow.roleId)) || linkedIds.some(id => gm.channelBelongs(g, id)))) throw new Error('ASSET_LINKED');
-  const role = flow.roleId ? await guild.roles.fetch(flow.roleId).catch(() => null) : null;
   if (flow.roleId && (!role || role.id === guild.id || role.managed || !role.editable || [settings.leaderRoleId, settings.managerRoleId, ...settings.systemRoles].includes(role.id) || role.permissions.has([PermissionsBitField.Flags.Administrator], false) || role.permissions.any([PermissionsBitField.Flags.ManageRoles, PermissionsBitField.Flags.ManageGuild, PermissionsBitField.Flags.ManageChannels, PermissionsBitField.Flags.ModerateMembers, PermissionsBitField.Flags.KickMembers, PermissionsBitField.Flags.BanMembers]))) throw new Error('INVALID_ROLE');
-  const owner = flow.ownerId
-    ? await guild.members.fetch({ user: String(flow.ownerId), force: true }).catch(() => guild.members.fetch(String(flow.ownerId)).catch(() => null))
-    : null;
   if (flow.ownerId && !owner) throw new Error('MEMBER_NOT_FOUND');
   if (owner?.user?.bot) throw new Error('BOT_OWNER_NOT_ALLOWED');
   if (flow.ownerId && !owner.roles.cache.has(flow.roleId)) throw new Error('OWNER_NOT_IN_ROLE');
   if (owner && groups.some(g => String(g.owner_id) === String(owner.id))) throw new Error('OWNER_ALREADY_HAS_GROUP');
-  let text, thread, voice;
   if (flow.textId) {
-    text = await channelById(guild, flow.textId);
     if (text?.type !== ChannelType.GuildText) throw new Error('CHANNEL_NOT_FOUND');
   }
   if (flow.threadId) {
-    thread = await channelById(guild, flow.threadId);
     if (!thread?.isThread?.() || thread.parentId !== flow.textId) throw new Error('INVALID_THREAD');
     if (thread.archived) throw new Error('THREAD_ARCHIVED');
   }
   if (flow.voiceId) {
-    voice = await channelById(guild, flow.voiceId);
     if (voice?.type !== ChannelType.GuildVoice || voice.id === settings.musicChannelId) throw new Error('CHANNEL_NOT_FOUND');
   }
   let members = [];
   if (includeMembers) {
     // Fetch the full role membership, not just the gateway cache. Import never grants/removes roles.
-    await guild.members.fetch();
     members = [...role.members.values()].map(member => String(member.id));
     if (!members.includes(owner.id)) throw new Error('OWNER_NOT_IN_ROLE');
     // When the flow started with “no text room”, the text resource is created
@@ -3725,6 +3746,8 @@ async function saveImportedGroup(interaction, flow) {
     const created = [];
     const permissionSnapshots = [];
     let operationToken = null;
+    let committedGroupId = null;
+    let committedGroupName = 'Group';
     // Import changes membership and shared resources, so the durable lock must
     // cover the whole guild rather than only the selected role.
     const operationKey = `guild:${interaction.guild.id}:group-import`;
@@ -3735,38 +3758,86 @@ async function saveImportedGroup(interaction, flow) {
       if (!operationToken) throw new Error('GROUP_OPERATION_BUSY');
       let { role, owner } = await validateImport(interaction.guild, flow, settings, false);
       if (!role || !owner) throw new Error('MEMBER_NOT_FOUND');
+      const resourceTasks = [];
       if (!flow.textId) {
-        const resources = await createImportTextResources(interaction.guild, flow, settings, role, permissionSnapshots);
-        if (resources.createdText) created.push(resources.text);
-        if (resources.thread) created.push(resources.thread);
+        resourceTasks.push({ kind: 'text', promise: createImportTextResources(interaction.guild, flow, settings, role, permissionSnapshots) });
       } else if (flow.createThread && !flow.threadId) {
-        const text = await channelById(interaction.guild, flow.textId);
-        if (!text || text.type !== ChannelType.GuildText) throw new Error('CHANNEL_NOT_FOUND');
-        if ((await threadChoices(text)).length) throw new Error('SHARED_CHANNEL');
-        const thread = await text.threads.create({ name: importGroupName(role), type: ChannelType.PrivateThread, invitable: false, reason: 'Create group thread from admin Add' });
-        flow.threadId = thread.id;
-        created.push(thread);
+        resourceTasks.push({
+          kind: 'thread',
+          promise: (async () => {
+            const text = await channelById(interaction.guild, flow.textId);
+            if (!text || text.type !== ChannelType.GuildText) throw new Error('CHANNEL_NOT_FOUND');
+            if ((await threadChoices(text)).length) throw new Error('SHARED_CHANNEL');
+            const thread = await text.threads.create({ name: importGroupName(role), type: ChannelType.PrivateThread, invitable: false, reason: 'Create group thread from admin Add' });
+            flow.threadId = thread.id;
+            created.push(thread);
+            return thread;
+          })()
+        });
       }
       if (!flow.voiceId) {
-        const voice = await createImportVoiceResource(interaction.guild, flow, settings, role);
-        created.push(voice);
+        resourceTasks.push({
+          kind: 'voice',
+          promise: createImportVoiceResource(interaction.guild, flow, settings, role).then(voice => {
+            created.push(voice);
+            return voice;
+          })
+        });
       }
+      const resourceResults = await Promise.allSettled(resourceTasks.map(task => task.promise));
+      let resourceFailure = null;
+      for (let index = 0; index < resourceResults.length; index++) {
+        const result = resourceResults[index];
+        if (result.status === 'rejected') {
+          resourceFailure ||= result.reason;
+          continue;
+        }
+        if (resourceTasks[index].kind === 'text') {
+          if (result.value.createdText) created.push(result.value.text);
+          if (result.value.thread) created.push(result.value.thread);
+        }
+      }
+      if (resourceFailure) throw resourceFailure;
       const assets = await validateImport(interaction.guild, flow, settings, true);
       const { text, thread, voice, members } = assets;
       const groupName = importGroupName(role);
       if (!groupName) throw new Error('NAME_REQUIRED');
+      committedGroupName = groupName;
       const existingNames = await gm.listGroups(interaction.guild.id, true);
       if (existingNames.some(item => item.status === 'active' && String(item.name).toLowerCase() === groupName.toLowerCase())) throw new Error('NAME_EXISTS');
       const textFlags = GROUP_TEXT_ACCESS;
       const voiceFlags = GROUP_VOICE_ACCESS;
-      for (const [channel, flags] of [[text, textFlags], [voice, voiceFlags]]) {
-        captureImportPermissionSnapshot(permissionSnapshots, channel, role.id, flags);
-      }
       const everyoneVoiceId = interaction.guild.roles.everyone.id;
-      captureImportPermissionSnapshot(permissionSnapshots, voice, everyoneVoiceId, ['ViewChannel', 'Connect']);
-      await text.permissionOverwrites.edit(role.id, Object.fromEntries(textFlags.map(flag => [flag, true])), { reason: 'Apply imported group text permissions' });
-      await voice.permissionOverwrites.edit(everyoneVoiceId, { ViewChannel: true, Connect: false }, { reason: 'Make group voice visible but not publicly joinable' });
-      await voice.permissionOverwrites.edit(role.id, Object.fromEntries(voiceFlags.map(flag => [flag, true])), { reason: 'Apply imported group voice permissions' });
+      const createdIds = new Set(created.map(resource => String(resource?.id || '')).filter(Boolean));
+      const textConfiguredDuringCreate = createdIds.has(String(text.id))
+        || permissionSnapshots.some(snapshot => String(snapshot.channel.id) === String(text.id) && snapshot.roleId === String(role.id));
+      const permissionTasks = [];
+      if (!textConfiguredDuringCreate) {
+        captureImportPermissionSnapshot(permissionSnapshots, text, role.id, textFlags);
+        permissionTasks.push(text.permissionOverwrites.edit(
+          role.id,
+          Object.fromEntries(textFlags.map(flag => [flag, true])),
+          { reason: 'Apply imported group text permissions' }
+        ));
+      }
+      if (!createdIds.has(String(voice.id))) {
+        captureImportPermissionSnapshot(permissionSnapshots, voice, role.id, voiceFlags);
+        captureImportPermissionSnapshot(permissionSnapshots, voice, everyoneVoiceId, ['ViewChannel', 'Connect']);
+        permissionTasks.push((async () => {
+          await voice.permissionOverwrites.edit(everyoneVoiceId, { ViewChannel: true, Connect: false }, { reason: 'Make group voice visible but not publicly joinable' });
+          await voice.permissionOverwrites.edit(role.id, Object.fromEntries(voiceFlags.map(flag => [flag, true])), { reason: 'Apply imported group voice permissions' });
+        })());
+      }
+      await Promise.all(permissionTasks);
+      const textOverwrite = text.permissionOverwrites.cache.get(String(role.id));
+      const voiceOverwrite = voice.permissionOverwrites.cache.get(String(role.id));
+      const everyoneVoiceOverwrite = voice.permissionOverwrites.cache.get(String(everyoneVoiceId));
+      if (textFlags.some(flag => !textOverwrite?.allow.has(PermissionsBitField.Flags[flag]))
+        || voiceFlags.some(flag => !voiceOverwrite?.allow.has(PermissionsBitField.Flags[flag]))
+        || !everyoneVoiceOverwrite?.allow.has(PermissionsBitField.Flags.ViewChannel)
+        || !everyoneVoiceOverwrite?.deny.has(PermissionsBitField.Flags.Connect)) {
+        throw new Error('GROUP_PERMISSION_VERIFY_FAILED');
+      }
       await gm.schema();
       const groupId = await dbManager.transaction(async tx => {
         const existing = await tx.all("SELECT * FROM managed_groups WHERE guild_id = ? AND status != 'deleted'", [interaction.guild.id]);
@@ -3784,6 +3855,7 @@ async function saveImportedGroup(interaction, flow) {
         await tx.run('INSERT INTO group_audit_log(guild_id,group_id,actor_id,action,details_json,created_at) VALUES(?,?,?,?,?,?)', [interaction.guild.id, importedId, interaction.user.id, 'group_add', JSON.stringify({ roleId: role.id, ownerId: owner.id, textId: text.id, threadId: thread?.id || null, voiceId: voice.id, members: members.length }), now]);
         return importedId;
       }, 'group-add');
+      committedGroupId = groupId;
       const failedMembers = await addImportThreadMembers(thread, members);
       if (failedMembers.length) await gm.audit(interaction.guild.id, interaction.user.id, groupId, 'group_thread_members_restore_failed', { userIds: failedMembers }).catch(() => {});
       invalidateGroupCaches(interaction.guild.id);
@@ -3793,17 +3865,43 @@ async function saveImportedGroup(interaction, flow) {
         console.error('[groups] failed to publish imported group command guide:', error?.message || error);
       });
       const importedGroup = await gm.getGroup(interaction.guild.id, groupId).catch(() => null);
-      if (importedGroup) await notifyGroupParties(interaction.guild, importedGroup, interaction.user.id, 'GROUP ADDED', `تم ربط القروب الموجود بالنظام بنجاح.\n\n${groupResourceSummary(importedGroup)}\n**Members Added :** ${members.length - failedMembers.length} / ${members.length}`);
+      if (importedGroup) await notifyGroupParties(interaction.guild, importedGroup, interaction.user.id, 'GROUP ADDED', `تم ربط القروب الموجود بالنظام بنجاح.\n\n${groupResourceSummary(importedGroup)}\n**Members Added :** ${members.length - failedMembers.length} / ${members.length}`).catch(error => {
+        console.error('[groups] failed to notify after committed group import:', error?.message || error);
+      });
       const result = `تم إنشاء وربط القروب **${safe(groupName)}** (#${groupId}) مع الرول وإضافة ${members.length - failedMembers.length} من ${members.length} عضوًا.${failedMembers.length ? ` تعذرت إضافة ${failedMembers.length} عضوًا للثريد وسيتم تسجيلها للمراجعة.` : ''}`;
       await gm.releaseOperationLock(operationKey, operationToken);
       operationToken = null;
       return result;
     } catch (error) {
-      for (const snapshot of permissionSnapshots.reverse()) {
-        await snapshot.channel.permissionOverwrites.edit(snapshot.roleId, snapshot.values, { reason: 'Rollback failed group Add permissions' }).catch(() => {});
-        if (!snapshot.existed) await snapshot.channel.permissionOverwrites.delete(snapshot.roleId, 'Remove rollback group overwrite').catch(() => {});
+      if (committedGroupId) {
+        await gm.runtimeLog(interaction.guild.id, committedGroupId, 'group_add:post_commit_warning', 'warning', {
+          message: String(error?.message || error).slice(0, 300)
+        }).catch(() => {});
+        await gm.releaseOperationLock(operationKey, operationToken).catch(() => {});
+        operationToken = null;
+        return `تم حفظ وربط القروب **${safe(committedGroupName)}** (#${committedGroupId}) بنجاح، لكن تعذرت بعض إجراءات ما بعد الحفظ. لم يتم حذف أي مورد محفوظ.`;
       }
-      for (const resource of created.reverse()) await resource?.delete?.('Rollback failed group Add').catch(() => {});
+      const rollbackFailures = [];
+      for (const snapshot of permissionSnapshots.reverse()) {
+        try {
+          await snapshot.channel.permissionOverwrites.edit(snapshot.roleId, snapshot.values, { reason: 'Rollback failed group Add permissions' });
+          if (!snapshot.existed) await snapshot.channel.permissionOverwrites.delete(snapshot.roleId, 'Remove rollback group overwrite');
+        } catch (rollbackError) {
+          rollbackFailures.push({ kind: 'permission', id: snapshot.channel?.id, code: rollbackError?.code || null, message: String(rollbackError?.message || rollbackError).slice(0, 300) });
+        }
+      }
+      for (const resource of created.reverse()) {
+        try { await resource?.delete?.('Rollback failed group Add'); }
+        catch (rollbackError) {
+          rollbackFailures.push({ kind: 'resource', id: resource?.id || null, code: rollbackError?.code || null, message: String(rollbackError?.message || rollbackError).slice(0, 300) });
+        }
+      }
+      if (rollbackFailures.length) {
+        error.rollbackFailures = rollbackFailures;
+        await gm.runtimeLog(interaction.guild.id, null, 'group_add:rollback_incomplete', 'error', {
+          message: String(error?.message || error).slice(0, 300), failures: rollbackFailures
+        }).catch(() => {});
+      }
       await gm.releaseOperationLock(operationKey, operationToken);
       throw error;
     }

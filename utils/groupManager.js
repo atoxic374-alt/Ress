@@ -396,8 +396,10 @@ async function validateConfig(guild, settings) {
     if (typeof guild.channels?.fetch !== 'function') return null;
     try { return await guild.channels.fetch(String(id)); } catch { return null; }
   };
-  const textCategory = await fetchChannel(settings.textCategoryId);
-  const voiceCategory = await fetchChannel(settings.voiceCategoryId);
+  const [textCategory, voiceCategory] = await Promise.all([
+    fetchChannel(settings.textCategoryId),
+    fetchChannel(settings.voiceCategoryId)
+  ]);
   if (!textCategory || textCategory.type !== ChannelType.GuildCategory) missing.push('textCategoryId');
   if (!voiceCategory || voiceCategory.type !== ChannelType.GuildCategory) missing.push('voiceCategoryId');
   const checkPermissions = (channel, key, extra = [], kind = 'categoryPermission') => {
@@ -454,9 +456,19 @@ async function validateConfig(guild, settings) {
       }
     }
   }
-  for (const roleId of [settings.mainRoleId, settings.leaderRoleId, settings.managerRoleId].filter(Boolean)) { const role = guild.roles.cache.get(roleId); if (!role) missing.push(`role:${roleId}`); else if (me?.roles?.highest && role.position >= me.roles.highest.position) missing.push(`roleHierarchy:${roleId}`); }
+  const configuredRoleIds = [settings.mainRoleId, settings.leaderRoleId, settings.managerRoleId].filter(Boolean);
+  const configuredRoles = await Promise.all(configuredRoleIds.map(async roleId => {
+    const cached = guild.roles.cache.get(roleId);
+    return cached || await guild.roles.fetch(roleId).catch(() => null);
+  }));
+  const roleById = new Map(configuredRoles.filter(Boolean).map(role => [String(role.id), role]));
+  for (const roleId of configuredRoleIds) {
+    const role = roleById.get(String(roleId));
+    if (!role) missing.push(`role:${roleId}`);
+    else if (me?.roles?.highest && role.position >= me.roles.highest.position) missing.push(`roleHierarchy:${roleId}`);
+  }
   if (settings.mainRoleId) {
-    const mainRole = guild.roles.cache.get(settings.mainRoleId);
+    const mainRole = roleById.get(String(settings.mainRoleId));
     if (mainRole && (mainRole.id === guild.id || mainRole.position < 2)) missing.push('mainRolePosition');
   }
   return missing;
@@ -836,12 +848,13 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
   const groupName = String(name || '').trim();
   if (!groupName || groupName.length > 100 || /[\u0000-\u001f]/.test(groupName)) throw new Error('NAME_REQUIRED');
 
-  const settings = await getSettings(guild.id);
+  const [settings, owner] = await Promise.all([
+    getSettings(guild.id),
+    guild.members.fetch(String(ownerId))
+  ]);
   const missing = await validateConfig(guild, settings);
   if (!settings.enabled) throw new Error('GROUP_SYSTEM_DISABLED');
   if (missing.length) throw new Error(`GROUP_SETUP_REQUIRED:${missing.join(',')}`);
-
-  const owner = await guild.members.fetch(String(ownerId));
   if (owner.user?.bot) throw new Error('BOT_NOT_ALLOWED');
 
   return withLock(`members:${guild.id}`, async () => {
@@ -851,11 +864,10 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
 
     try {
       return await withLock(`create:${guild.id}:${owner.id}`, async () => {
-        const existingRows = await dbManager.all(
-          "SELECT * FROM managed_groups WHERE guild_id = ? AND status = 'active'",
-          [guild.id]
+        const ownedGroup = await dbManager.get(
+          "SELECT id FROM managed_groups WHERE guild_id = ? AND owner_id = ? AND status = 'active' LIMIT 1",
+          [guild.id, owner.id]
         );
-        const ownedGroup = existingRows.map(hydrate).find(group => String(group.owner_id) === String(owner.id));
         if (ownedGroup) throw new Error('OWNER_ALREADY_HAS_GROUP');
 
         const now = Date.now();
@@ -865,11 +877,13 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
         let voice = null;
         let leaderRole = null;
         let leaderRoleAdded = false;
+        let groupRoleAdded = false;
         let createdGroupId = null;
         let reusedSharedText = false;
         let sharedTextPermissionSnapshot = null;
         let currentStage = 'role_create';
         const created = [];
+        let pendingVoiceCreation = null;
 
         const reportProgress = async (stage, status) => {
           if (typeof onProgress !== 'function') return;
@@ -908,13 +922,8 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
           created.push(['role', role]);
 
           if (settings.mainRoleId) {
-            const mainRole = guild.roles.cache.get(settings.mainRoleId)
-              || await guild.roles.fetch(settings.mainRoleId).catch(() => null);
-            if (!mainRole || mainRole.id === guild.id || mainRole.position < 2) {
-              throw new Error('MAIN_ROLE_INVALID');
-            }
             await runStage('role_position', async () => {
-              const freshMainRole = await guild.roles.fetch(mainRole.id);
+              const freshMainRole = await guild.roles.fetch(settings.mainRoleId);
               if (!freshMainRole || freshMainRole.id === guild.id || freshMainRole.position < 2) {
                 throw new Error('MAIN_ROLE_INVALID');
               }
@@ -939,17 +948,72 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
           const bypassTimer = setTimeout(() => global.groupRoleGrantBypass.delete(ownerRoleKey), 15000);
           bypassTimer.unref?.();
 
+          const leaderRolePromise = settings.leaderRoleId
+            ? guild.roles.cache.get(settings.leaderRoleId)
+              ? Promise.resolve(guild.roles.cache.get(settings.leaderRoleId))
+              : guild.roles.fetch(settings.leaderRoleId).catch(() => null)
+            : Promise.resolve(null);
           await runStage('owner_group_role_add', () => owner.roles.add(role, 'Managed group owner'));
+          groupRoleAdded = true;
 
           if (settings.leaderRoleId) {
-            leaderRole = guild.roles.cache.get(settings.leaderRoleId)
-              || await guild.roles.fetch(settings.leaderRoleId).catch(() => null);
+            leaderRole = await leaderRolePromise;
             if (!leaderRole) throw new Error('LEADER_ROLE_INVALID');
             if (!owner.roles.cache.has(leaderRole.id)) {
               await runStage('owner_leader_role_add', () => owner.roles.add(leaderRole, 'Managed group leader role'));
               leaderRoleAdded = true;
             }
           }
+
+          const voiceOverwrites = [
+            {
+              id: guild.roles.everyone.id,
+              allow: [PermissionsBitField.Flags.ViewChannel],
+              deny: [PermissionsBitField.Flags.Connect]
+            },
+            {
+              id: role.id,
+              allow: [
+                PermissionsBitField.Flags.ViewChannel,
+                PermissionsBitField.Flags.Connect,
+                PermissionsBitField.Flags.Speak,
+                PermissionsBitField.Flags.Stream,
+                PermissionsBitField.Flags.UseVAD
+              ]
+            }
+          ];
+          pendingVoiceCreation = runStage('voice_channel_create', () => guild.channels.create({
+            name: groupName.slice(0, 100),
+            type: ChannelType.GuildVoice,
+            parent: settings.voiceCategoryId,
+            permissionOverwrites: voiceOverwrites,
+            reason: 'Create managed group voice channel'
+          })).then(createdVoice => {
+            voice = createdVoice;
+            created.push(['voice', createdVoice]);
+            return createdVoice;
+          });
+          // Attach a handler immediately; the promise is awaited below and again
+          // in rollback, but may reject while the independent text path is running.
+          pendingVoiceCreation.catch(() => null);
+
+          const textOverwrites = [
+            { id: guild.roles.everyone.id, deny: [PermissionsBitField.Flags.ViewChannel] },
+            {
+              id: role.id,
+              allow: [
+                PermissionsBitField.Flags.ViewChannel,
+                PermissionsBitField.Flags.SendMessages,
+                PermissionsBitField.Flags.SendMessagesInThreads,
+                PermissionsBitField.Flags.ReadMessageHistory,
+                PermissionsBitField.Flags.AddReactions,
+                PermissionsBitField.Flags.AttachFiles,
+                PermissionsBitField.Flags.EmbedLinks,
+                PermissionsBitField.Flags.UseExternalEmojis,
+                PermissionsBitField.Flags.UseExternalStickers
+              ]
+            }
+          ];
 
           if (settings.chatMode === GROUP_CHAT_MODES.THREADS) {
             currentStage = 'shared_text_resolve';
@@ -1026,83 +1090,57 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
               name: `📝・${groupName.slice(0, 90)}`,
               type: ChannelType.GuildText,
               parent: settings.textCategoryId,
+              permissionOverwrites: textOverwrites,
               reason: 'Create managed group text channel'
             }));
             created.push(['channel', text]);
           }
 
-          if (settings.chatMode !== GROUP_CHAT_MODES.THREADS) {
-            const textOverwrites = [
-              { id: guild.roles.everyone.id, deny: [PermissionsBitField.Flags.ViewChannel] },
-              {
-                id: role.id,
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.SendMessagesInThreads,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                  PermissionsBitField.Flags.AddReactions,
-                  PermissionsBitField.Flags.AttachFiles,
-                  PermissionsBitField.Flags.EmbedLinks,
-                  PermissionsBitField.Flags.UseExternalEmojis,
-                  PermissionsBitField.Flags.UseExternalStickers
-                ]
-              }
-            ];
-            await runStage('text_channel_permissions', () => text.permissionOverwrites.set(
-              textOverwrites,
-              'Secure managed group text space'
-            ));
-          }
-
-          voice = await runStage('voice_channel_create', () => guild.channels.create({
-            name: groupName.slice(0, 100),
-            type: ChannelType.GuildVoice,
-            parent: settings.voiceCategoryId,
-            reason: 'Create managed group voice channel'
-          }));
-          created.push(['voice', voice]);
-
-          const voiceOverwrites = [
-            {
-              id: guild.roles.everyone.id,
-              allow: [PermissionsBitField.Flags.ViewChannel],
-              deny: [PermissionsBitField.Flags.Connect]
-            },
-            {
-              id: role.id,
-              allow: [
-                PermissionsBitField.Flags.ViewChannel,
-                PermissionsBitField.Flags.Connect,
-                PermissionsBitField.Flags.Speak,
-                PermissionsBitField.Flags.Stream,
-                PermissionsBitField.Flags.UseVAD
-              ]
-            }
-          ];
-          await runStage('voice_channel_permissions', () => voice.permissionOverwrites.set(
-            voiceOverwrites,
-            'Secure managed group voice space'
-          ));
+          voice = await pendingVoiceCreation;
+          /*
+           * Channel overwrites are supplied in the create requests above so
+           * new group rooms are never briefly created with default visibility.
+           */
 
           await runStage('resource_verification', async () => {
-            const [freshRole, freshText, freshVoice] = await Promise.all([
+            const [freshRole, freshText, freshVoice, freshThread, mainRole] = await Promise.all([
               guild.roles.fetch(role.id),
               guild.channels.fetch(text.id),
-              guild.channels.fetch(voice.id)
+              guild.channels.fetch(voice.id),
+              thread ? guild.channels.fetch(thread.id) : Promise.resolve(null),
+              settings.mainRoleId ? guild.roles.fetch(settings.mainRoleId) : Promise.resolve(null)
             ]);
             if (!freshRole || !freshText || !freshVoice) throw new Error('GROUP_RESOURCE_MISSING');
-            if (settings.mainRoleId) {
-              const mainRole = await guild.roles.fetch(settings.mainRoleId);
-              if (!mainRole || freshRole.position >= mainRole.position) {
-                throw new Error('GROUP_ROLE_POSITION_NOT_CONFIRMED');
-              }
+            if (settings.mainRoleId && (!mainRole || freshRole.position >= mainRole.position)) {
+              throw new Error('GROUP_ROLE_POSITION_NOT_CONFIRMED');
+            }
+            if (freshText.type !== ChannelType.GuildText || freshVoice.type !== ChannelType.GuildVoice) {
+              throw new Error('GROUP_RESOURCE_TYPE_INVALID');
+            }
+            if (settings.chatMode !== GROUP_CHAT_MODES.THREADS && String(freshText.parentId || '') !== String(settings.textCategoryId || '')) {
+              throw new Error('GROUP_TEXT_CATEGORY_INVALID');
+            }
+            if (String(freshVoice.parentId || '') !== String(settings.voiceCategoryId || '')) {
+              throw new Error('GROUP_VOICE_CATEGORY_INVALID');
+            }
+            const textRoleOverwrite = freshText.permissionOverwrites.cache.get(role.id);
+            const voiceRoleOverwrite = freshVoice.permissionOverwrites.cache.get(role.id);
+            const voiceEveryoneOverwrite = freshVoice.permissionOverwrites.cache.get(guild.roles.everyone.id);
+            const textAccessFlags = ['ViewChannel', 'SendMessages', 'SendMessagesInThreads', 'ReadMessageHistory'];
+            const voiceAccessFlags = ['ViewChannel', 'Connect', 'Speak'];
+            if (textAccessFlags.some(flag => !textRoleOverwrite?.allow.has(PermissionsBitField.Flags[flag]))) {
+              throw new Error('GROUP_TEXT_PERMISSIONS_NOT_CONFIRMED');
+            }
+            if (voiceAccessFlags.some(flag => !voiceRoleOverwrite?.allow.has(PermissionsBitField.Flags[flag]))
+              || !voiceEveryoneOverwrite?.allow.has(PermissionsBitField.Flags.ViewChannel)
+              || !voiceEveryoneOverwrite?.deny.has(PermissionsBitField.Flags.Connect)) {
+              throw new Error('GROUP_VOICE_PERMISSIONS_NOT_CONFIRMED');
             }
             if (thread) {
-              const freshThread = await guild.channels.fetch(thread.id);
               if (!freshThread?.isThread?.() || String(freshThread.parentId) !== String(freshText.id)) {
                 throw new Error('GROUP_THREAD_LINK_INVALID');
               }
+              if (freshThread.archived || freshThread.locked) throw new Error('GROUP_THREAD_UNAVAILABLE');
               const ownerThreadMember = await freshThread.members.fetch(owner.id);
               if (!ownerThreadMember) throw new Error('THREAD_OWNER_MEMBERSHIP_NOT_CONFIRMED');
               thread = freshThread;
@@ -1125,7 +1163,12 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
 
           const group = await runStage('database_verify', async () => {
             const saved = await getGroup(guild.id, createdGroupId);
-            if (!saved || String(saved.role_id) !== String(role.id)
+            if (!saved || String(saved.guild_id) !== String(guild.id)
+              || String(saved.name) !== groupName
+              || String(saved.owner_id) !== String(owner.id)
+              || String(saved.status) !== 'active'
+              || !saved.memberIds?.map(String).includes(String(owner.id))
+              || String(saved.role_id) !== String(role.id)
               || String(saved.text_channel_id) !== String(text.id)
               || String(saved.voice_channel_id) !== String(voice.id)
               || String(saved.thread_id || '') !== String(thread?.id || '')) {
@@ -1134,44 +1177,58 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
             return saved;
           });
 
-          await audit(guild.id, actorId || owner.id, group.id, 'group_create', {
+          await Promise.all([
+            audit(guild.id, actorId || owner.id, group.id, 'group_create', {
             roleId: role.id,
             textId: text.id,
             threadId: thread?.id,
             voiceId: voice.id,
-            completedStages: [
-              'role_create', 'owner_group_role_add', 'thread_create',
-              ...(thread ? ['thread_parent_permissions', 'thread_owner_add', 'thread_owner_verify'] : []),
-              'voice_channel_create', 'voice_channel_permissions', 'resource_verification', 'database_commit'
-            ]
-          }).catch(() => null);
-
-          await runtimeLog(guild.id, group.id, 'group_create:completed', 'info', {
+              completedStages: [
+                'role_create', ...(settings.mainRoleId ? ['role_position'] : []), 'owner_group_role_add',
+                ...(leaderRoleAdded ? ['owner_leader_role_add'] : []),
+                ...(thread ? ['shared_text_resolve', 'thread_create', 'thread_parent_permissions', 'thread_validate', 'thread_owner_add', 'thread_owner_verify'] : ['text_channel_create']),
+                'voice_channel_create', 'resource_verification', 'database_commit', 'database_verify'
+              ]
+            }).catch(() => null),
+            runtimeLog(guild.id, group.id, 'group_create:completed', 'info', {
             ownerId: String(owner.id),
             roleId: role.id,
             textId: text.id,
             threadId: thread?.id || null,
             voiceId: voice.id
-          }).catch(() => null);
+            }).catch(() => null)
+          ]);
 
           return group;
         } catch (error) {
+          if (pendingVoiceCreation) await pendingVoiceCreation.catch(() => null);
           await runtimeLog(guild.id, createdGroupId, 'group_create:rollback_started', 'warning', {
             stage: error?.stage || currentStage,
             code: error?.code || error?.cause?.code || null,
             message: String(error?.message || error).slice(0, 500)
           }).catch(() => null);
 
+          const rollbackFailures = [];
+          const recordRollbackFailure = (kind, id, rollbackError) => rollbackFailures.push({
+            kind, id: id || null, code: rollbackError?.code || null,
+            message: String(rollbackError?.message || rollbackError).slice(0, 300)
+          });
           if (createdGroupId) {
-            await dbManager.run(
-              "UPDATE managed_groups SET status = 'deleted', archived_at = ?, updated_at = ? WHERE guild_id = ? AND id = ?",
-              [Date.now(), Date.now(), guild.id, Number(createdGroupId)]
-            ).catch(() => null);
+            try {
+              await dbManager.run(
+                "UPDATE managed_groups SET status = 'deleted', archived_at = ?, updated_at = ? WHERE guild_id = ? AND id = ?",
+                [Date.now(), Date.now(), guild.id, Number(createdGroupId)]
+              );
+            } catch (rollbackError) { recordRollbackFailure('database_status', createdGroupId, rollbackError); }
           }
           if (leaderRoleAdded && leaderRole) {
-            await owner.roles.remove(leaderRole, 'Rollback incomplete group creation').catch(() => null);
+            try { await owner.roles.remove(leaderRole, 'Rollback incomplete group creation'); }
+            catch (rollbackError) { recordRollbackFailure('leader_role', leaderRole.id, rollbackError); }
           }
-          const rollbackFailures = [];
+          if (groupRoleAdded && role) {
+            try { await owner.roles.remove(role, 'Rollback incomplete group creation'); }
+            catch (rollbackError) { recordRollbackFailure('group_role_assignment', role.id, rollbackError); }
+          }
           if (sharedTextPermissionSnapshot) {
             try {
               if (sharedTextPermissionSnapshot.existed) {

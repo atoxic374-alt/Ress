@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { DatabaseManager } = require('./utils/database');
-const { ChannelType } = require('discord.js');
+const { ChannelType, PermissionsBitField } = require('discord.js');
 
 // Keep this integration test isolated from the production SQLite file.
 const databaseModule = require('./utils/database');
@@ -66,8 +66,10 @@ async function testCreateGroupRoleDefaults() {
   const guildId = '1000000000000000200';
   const textCategoryId = '1000000000000000201';
   const voiceCategoryId = '1000000000000000202';
+  const mainRoleId = '1000000000000000203';
   const roleOptions = [];
   const roleCache = new Map();
+  roleCache.set(mainRoleId, { id: mainRoleId, position: 10 });
   const owner = {
     id: OWNER,
     user: { id: OWNER, bot: false },
@@ -89,7 +91,11 @@ async function testCreateGroupRoleDefaults() {
       everyone: { id: guildId },
       create: async options => {
         roleOptions.push(options);
-        const role = { id: 'new-group-role', name: options.name, hexColor: '#000000', position: 1, delete: async () => {} };
+        const role = {
+          id: 'new-group-role', name: options.name, hexColor: '#000000', position: 1,
+          setPosition: async position => { role.position = position; },
+          delete: async () => {}
+        };
         roleCache.set(role.id, role);
         return role;
       },
@@ -100,7 +106,19 @@ async function testCreateGroupRoleDefaults() {
       fetch: async id => channelsCache.get(String(id)) || null,
       create: async options => {
         const id = options.type === ChannelType.GuildVoice ? 'created-voice-channel' : 'created-text-channel';
-        const channel = { id, name: options.name, type: options.type, permissionOverwrites: { set: async () => {} }, delete: async () => {} };
+        const permissionCache = new Map((options.permissionOverwrites || []).map(overwrite => [String(overwrite.id), {
+          id: String(overwrite.id),
+          allow: { has: flag => (overwrite.allow || []).includes(flag) },
+          deny: { has: flag => (overwrite.deny || []).includes(flag) }
+        }]));
+        const channel = {
+          id,
+          name: options.name,
+          type: options.type,
+          parentId: options.parent,
+          permissionOverwrites: { cache: permissionCache, set: async () => {} },
+          delete: async () => {}
+        };
         channelsCache.set(id, channel);
         return channel;
       }
@@ -110,7 +128,8 @@ async function testCreateGroupRoleDefaults() {
     enabled: true,
     chatMode: 'channels',
     textCategoryId,
-    voiceCategoryId
+    voiceCategoryId,
+    mainRoleId
   }, ACTOR);
   const group = await gm.createGroup(guild, { name: 'نسور الشمال', ownerId: OWNER }, ACTOR);
   assert.equal(roleOptions.length, 1);
@@ -118,6 +137,13 @@ async function testCreateGroupRoleDefaults() {
   assert.equal(roleOptions[0].color, 0, 'new group roles use Discord no-color');
   assert.equal(group.role_id, 'new-group-role');
   assert.equal(group.color, '#000000', 'no-color is persisted for resource restoration');
+  assert.equal(roleCache.get('new-group-role').position, 9, 'group role is explicitly placed below the main role');
+  const createdText = channelsCache.get('created-text-channel');
+  const createdVoice = channelsCache.get('created-voice-channel');
+  assert.equal(createdText.permissionOverwrites.cache.get('new-group-role').allow.has(PermissionsBitField.Flags.ViewChannel), true,
+    'text access is included in the channel creation request');
+  assert.equal(createdVoice.permissionOverwrites.cache.get(guildId).deny.has(PermissionsBitField.Flags.Connect), true,
+    'public voice connection is denied at channel creation');
   global.groupRoleGrantBypass?.clear?.();
 }
 
