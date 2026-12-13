@@ -2542,7 +2542,12 @@ async function logActivitySkip(guildId, userId, groupId, metric, reason, details
 function registerInteractionHandler(client) {
   if (registered) return;
   registered = true;
-  router.register('groups_', handleInteraction, { name: 'groups', priority: 95, types: ['button', 'modal', 'stringSelect', 'userSelect', 'roleSelect', 'channelSelect'] });
+  router.register('groups_', handleInteraction, {
+    name: 'groups',
+    priority: 95,
+    timeoutMs: 240000,
+    types: ['button', 'modal', 'stringSelect', 'userSelect', 'roleSelect', 'channelSelect']
+  });
 
   // Never bulk-delete ordinary messages here. A previous heuristic removed every
   // non-bot message without components, which destroyed normal group conversations.

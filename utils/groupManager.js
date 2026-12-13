@@ -412,10 +412,9 @@ async function validateConfig(guild, settings) {
     // reliably from the category alone. Check the complete set used by this flow
     // (private-thread creation and adding the owner) against that parent.
     let sharedText = null;
-    let allChannels = guild.channels?.cache;
-    if (typeof guild.channels?.fetch === 'function') {
-      try { allChannels = await guild.channels.fetch() || allChannels; } catch {}
-    }
+    // Guild channel cache is already hydrated by discord.js; avoid a full
+    // REST fetch of every channel on each group creation.
+    const allChannels = guild.channels?.cache;
     const channelList = typeof allChannels?.values === 'function'
       ? allChannels.values()
       : Array.isArray(allChannels) ? allChannels : [];
@@ -914,10 +913,24 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
             if (!mainRole || mainRole.id === guild.id || mainRole.position < 2) {
               throw new Error('MAIN_ROLE_INVALID');
             }
-            await runStage('role_position', () => role.setPosition(
-              Math.max(1, mainRole.position - 1),
-              'Place managed group role under Main Role'
-            ));
+            await runStage('role_position', async () => {
+              const freshMainRole = await guild.roles.fetch(mainRole.id);
+              if (!freshMainRole || freshMainRole.id === guild.id || freshMainRole.position < 2) {
+                throw new Error('MAIN_ROLE_INVALID');
+              }
+              await role.setPosition(
+                Math.max(1, freshMainRole.position - 1),
+                'Place managed group role under Main Role'
+              );
+              const [freshRole, verifiedMainRole] = await Promise.all([
+                guild.roles.fetch(role.id),
+                guild.roles.fetch(freshMainRole.id)
+              ]);
+              if (!freshRole || !verifiedMainRole || freshRole.position >= verifiedMainRole.position) {
+                throw new Error('GROUP_ROLE_POSITION_NOT_CONFIRMED');
+              }
+              role = freshRole;
+            });
           }
 
           if (!global.groupRoleGrantBypass) global.groupRoleGrantBypass = new Set();
@@ -1079,6 +1092,12 @@ async function createGroup(guild, { name, description = '', ownerId, color = 0, 
               guild.channels.fetch(voice.id)
             ]);
             if (!freshRole || !freshText || !freshVoice) throw new Error('GROUP_RESOURCE_MISSING');
+            if (settings.mainRoleId) {
+              const mainRole = await guild.roles.fetch(settings.mainRoleId);
+              if (!mainRole || freshRole.position >= mainRole.position) {
+                throw new Error('GROUP_ROLE_POSITION_NOT_CONFIRMED');
+              }
+            }
             if (thread) {
               const freshThread = await guild.channels.fetch(thread.id);
               if (!freshThread?.isThread?.() || String(freshThread.parentId) !== String(freshText.id)) {
