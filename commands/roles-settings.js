@@ -909,7 +909,13 @@ async function reorderSpecialRolesByTop(guild, guildConfig) {
 
 async function applyRoleCategoryPosition(role, guildConfig) {
   if (!role || !guildConfig?.roleCategoryId) return;
-  await reorderSpecialRolesByTop(role.guild, guildConfig).catch(() => {});
+  const referenceRole = role.guild.roles.cache.get(guildConfig.roleCategoryId)
+    || await role.guild.roles.fetch(guildConfig.roleCategoryId).catch(() => null);
+  if (!referenceRole || !role.editable) return;
+  // لا نعيد حساب وتحريك كل الرولات عند إنشاء رول واحد؛ طلب واحد يكفي لوضعه تحت المرجع.
+  await role.setPosition(Math.max(1, referenceRole.position - 1)).catch(error => {
+    console.warn(`[PrivateRole] تعذر وضع الرول ${role.id} تحت رول التصنيف ${referenceRole.id}:`, error.message);
+  });
 }
 
 async function buildTopRolesEmbed(guild, guildConfig) {
@@ -2550,33 +2556,47 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       await interaction.reply({ content: '❌ لا تملك صلاحية.', ephemeral: true });
       return;
     }
-    await interaction.deferReply({ ephemeral: true });
     const userId = interaction.customId.split('_')[3];
-    const reason = interaction.fields.getTextInputValue('reject_reason');
-    const guildConfig = getGuildConfig(interaction.guild.id);
-    const pendingRequests = { ...(guildConfig.pendingRoleRequests || {}) };
-    delete pendingRequests[userId];
-    const cooldowns = { ...(guildConfig.requestCooldowns || {}) };
-    cooldowns[userId] = Date.now();
-    updateGuildConfig(interaction.guild.id, { pendingRoleRequests: pendingRequests, requestCooldowns: cooldowns });
-    const member = await interaction.guild.members.fetch(userId).catch(() => null);
-    if (member) {
-      await member.send(`**❌ تم رفض طلب الرول الخاص. السبب :\m ${reason}**`).catch(() => {});
+    const approvalKey = `${interaction.guild.id}:${userId}`;
+    if (pendingRoleApprovals.has(approvalKey)) {
+      await interaction.reply({ content: '⚠️ هذا الطلب قيد المعالجة الآن. انتظر انتهاء العملية قبل إعادة المحاولة.', ephemeral: true }).catch(() => {});
+      return;
     }
+    pendingRoleApprovals.add(approvalKey);
+    try {
+      await interaction.deferReply({ ephemeral: true });
+      const reason = interaction.fields.getTextInputValue('reject_reason');
+      const guildConfig = getGuildConfig(interaction.guild.id);
+      const pendingRequests = { ...(guildConfig.pendingRoleRequests || {}) };
+      if (!pendingRequests[userId]) {
+        await interaction.editReply({ content: '⚠️ هذا الطلب تمت معالجته مسبقاً أو لم يعد موجوداً.' });
+        return;
+      }
+      delete pendingRequests[userId];
+      const cooldowns = { ...(guildConfig.requestCooldowns || {}) };
+      cooldowns[userId] = Date.now();
+      updateGuildConfig(interaction.guild.id, { pendingRoleRequests: pendingRequests, requestCooldowns: cooldowns });
+      const member = await interaction.guild.members.fetch(userId).catch(() => null);
+      if (member) {
+        await member.send(`**❌ تم رفض طلب الرول الخاص. السبب :\n${reason}**`).catch(() => {});
+      }
 
-    const updatedEmbed = interaction.message?.embeds?.[0]
-      ? EmbedBuilder.from(interaction.message.embeds[0])
-      : colorManager.createEmbed().setTitle('Rejected Prv Role ');
-    updatedEmbed
-      .setFields(
-        { name: 'العضو', value: member ? `<@${member.id}>` : `<@${userId}>`, inline: true },
-        { name: 'المسؤول الرافض', value: `<@${interaction.user.id}>`, inline: true },
-        { name: 'سبب الرفض', value: reason || 'بدون سبب', inline: false }
-      )
-      .setFooter({ text: 'Prv Sys;' });
-    await interaction.message?.edit({ embeds: [updatedEmbed], components: [] }).catch(() => {});
+      const updatedEmbed = interaction.message?.embeds?.[0]
+        ? EmbedBuilder.from(interaction.message.embeds[0])
+        : colorManager.createEmbed().setTitle('Rejected Prv Role ');
+      updatedEmbed
+        .setFields(
+          { name: 'العضو', value: member ? `<@${member.id}>` : `<@${userId}>`, inline: true },
+          { name: 'المسؤول الرافض', value: `<@${interaction.user.id}>`, inline: true },
+          { name: 'سبب الرفض', value: reason || 'بدون سبب', inline: false }
+        )
+        .setFooter({ text: 'Prv Sys;' });
+      await interaction.message?.edit({ embeds: [updatedEmbed], components: [] }).catch(() => {});
 
-    await interaction.editReply({ content: '✅ تم إرسال سبب الرفض.' });
+      await interaction.editReply({ content: '✅ تم إرسال سبب الرفض.' });
+    } finally {
+      pendingRoleApprovals.delete(approvalKey);
+    }
     return;
   }
 
