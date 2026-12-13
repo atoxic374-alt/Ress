@@ -908,14 +908,18 @@ async function reorderSpecialRolesByTop(guild, guildConfig) {
 }
 
 async function applyRoleCategoryPosition(role, guildConfig) {
-  if (!role || !guildConfig?.roleCategoryId) return;
+  if (!role || !guildConfig?.roleCategoryId) return true;
   const referenceRole = role.guild.roles.cache.get(guildConfig.roleCategoryId)
     || await role.guild.roles.fetch(guildConfig.roleCategoryId).catch(() => null);
-  if (!referenceRole || !role.editable) return;
+  if (!referenceRole || !role.editable) return false;
   // لا نعيد حساب وتحريك كل الرولات عند إنشاء رول واحد؛ طلب واحد يكفي لوضعه تحت المرجع.
-  await role.setPosition(Math.max(1, referenceRole.position - 1)).catch(error => {
+  try {
+    await role.setPosition(Math.max(1, referenceRole.position - 1));
+    return true;
+  } catch (error) {
     console.warn(`[PrivateRole] تعذر وضع الرول ${role.id} تحت رول التصنيف ${referenceRole.id}:`, error.message);
-  });
+    return false;
+  }
 }
 
 async function buildTopRolesEmbed(guild, guildConfig) {
@@ -2469,19 +2473,30 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       const restoredPendingRequests = { ...(getGuildConfig(interaction.guild.id).pendingRoleRequests || {}) };
       restoredPendingRequests[userId] = pendingRequest;
       updateGuildConfig(interaction.guild.id, { pendingRoleRequests: restoredPendingRequests });
-      await interaction.message.edit({ content: '❌ فشل إنشاء الرول. تحقق من الصلاحيات.', components: [] }).catch(() => {});
       if (acknowledged) {
-        await interaction.editReply({ content: '❌ فشل إنشاء الرول. تحقق من الصلاحيات.' }).catch(() => {});
+        await interaction.editReply({ content: '❌ فشل إنشاء الرول. تحقق من صلاحية Manage Roles وترتيب رول البوت، ثم أعد المحاولة.' }).catch(() => {});
       } else {
-        await respondEphemeral(interaction, { content: '❌ فشل إنشاء الرول. تحقق من الصلاحيات.' });
+        await respondEphemeral(interaction, { content: '❌ فشل إنشاء الرول. تحقق من صلاحية Manage Roles وترتيب رول البوت، ثم أعد المحاولة.' });
       }
       return;
     }
-    await applyRoleCategoryPosition(role, getGuildConfig(interaction.guild.id));
+    const rolePositioned = await applyRoleCategoryPosition(role, getGuildConfig(interaction.guild.id));
 
     const roleAddResult = await member.roles.add(role, 'منح رول خاص عبر الطلب').catch(() => null);
     if (!roleAddResult) {
-      await interaction.message.edit({ content: '⚠️ تم إنشاء الرول لكن تعذر منحه للعضو.', components: [] }).catch(() => {});
+      await role.delete('تعذر إسناد الرول لصاحب طلب Private Role').catch(deleteError => {
+        console.error(`[PrivateRole] تعذر حذف الرول غير المسند ${role.id}:`, deleteError.message);
+      });
+      const restoredPendingRequests = { ...(getGuildConfig(interaction.guild.id).pendingRoleRequests || {}) };
+      restoredPendingRequests[userId] = pendingRequest;
+      updateGuildConfig(interaction.guild.id, { pendingRoleRequests: restoredPendingRequests });
+      const assignmentError = '❌ فشل إسناد الرول للعضو؛ أُعيد الطلب للمراجعة. تحقق من Manage Roles وترتيب رول البوت ثم أعد المحاولة.';
+      if (acknowledged) {
+        await interaction.editReply({ content: assignmentError }).catch(() => {});
+      } else {
+        await respondEphemeral(interaction, { content: assignmentError });
+      }
+      return;
     }
 
     addRoleEntry(role.id, {
@@ -2521,9 +2536,9 @@ async function handleCustomRolesInteraction(interaction, client, BOT_OWNERS) {
       .setFooter({ text: 'Prv Sys;' });
     await interaction.message.edit({ embeds: [updatedEmbed], components: [] }).catch(() => {});
     if (acknowledged) {
-      await interaction.editReply({ content: `✅ المسؤول الموافق : <@${interaction.user.id}>` }).catch(() => {});
+      await interaction.editReply({ content: `✅ المسؤول الموافق : <@${interaction.user.id}>${rolePositioned ? '' : '\n⚠️ أُسند الرول للعضو، لكن تعذر نقله تحت رول التصنيف. تحقق من ترتيب رول البوت وصلاحية Manage Roles.'}` }).catch(() => {});
     } else {
-      await respondEphemeral(interaction, { content: `✅ المسؤول الموافق : <@${interaction.user.id}>` });
+      await respondEphemeral(interaction, { content: `✅ المسؤول الموافق : <@${interaction.user.id}>${rolePositioned ? '' : '\n⚠️ أُسند الرول للعضو، لكن تعذر نقله تحت رول التصنيف. تحقق من ترتيب رول البوت وصلاحية Manage Roles.'}` });
     }
     } finally {
       pendingRoleApprovals.delete(approvalKey);
