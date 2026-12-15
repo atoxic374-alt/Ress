@@ -1,0 +1,329 @@
+const {
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    ChannelType,
+    ContainerBuilder,
+    MessageFlags,
+    PermissionsBitField,
+    SectionBuilder,
+    SeparatorBuilder,
+    TextDisplayBuilder,
+    ThumbnailBuilder
+} = require('discord.js');
+const colorManager = require('./colorManager');
+const { getGuildBannerHexFast } = require('./guildBannerColor');
+const { colorToNumber } = require('./structuredContainer');
+
+const ACTIVITY_QUERY_BATCH_SIZE = 300;
+const DM_INTERVAL_MS = 2000;
+const PROGRESS_EVERY = 5;
+const activeNotificationGuilds = new Set();
+const lastVoiceChannelByGuild = new Map();
+
+function placeholders(count) {
+    return Array.from({ length: count }, () => '(?)').join(', ');
+}
+
+function wait(milliseconds) {
+    return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+function isRateLimitError(error) {
+    return Number(error?.status) === 429
+        || Number(error?.code) === 429
+        || Number(error?.rawError?.code) === 429
+        || Number(error?.rawError?.status) === 429;
+}
+
+function getRetryAfterMs(error) {
+    const retryAfterMs = Number(error?.retryAfter);
+    if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) return retryAfterMs;
+
+    const retryAfterSeconds = Number(error?.rawError?.retry_after ?? error?.retry_after);
+    if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) return retryAfterSeconds * 1000;
+
+    return 2000;
+}
+
+function getJoinableVoiceChannels(guild) {
+    const everyoneRole = guild.roles?.everyone || guild.roles?.cache?.get(guild.id);
+    return [...(guild.channels?.cache?.values?.() || [])].filter(channel => {
+        if (channel.type !== ChannelType.GuildVoice) return false;
+        if (!everyoneRole || typeof channel.permissionsFor !== 'function') return true;
+        try {
+            const permissions = channel.permissionsFor(everyoneRole);
+            return Boolean(permissions?.has(PermissionsBitField.Flags.ViewChannel)
+                && permissions?.has(PermissionsBitField.Flags.Connect));
+        } catch {
+            return false;
+        }
+    });
+}
+
+function chooseVoiceChannel(guild, channels) {
+    const candidates = Array.isArray(channels) ? channels : getJoinableVoiceChannels(guild);
+    if (!candidates.length) return null;
+
+    const previousId = lastVoiceChannelByGuild.get(String(guild.id));
+    const alternatives = candidates.length > 1
+        ? candidates.filter(channel => channel.id !== previousId)
+        : candidates;
+    const selected = alternatives[Math.floor(Math.random() * alternatives.length)] || candidates[0];
+    lastVoiceChannelByGuild.set(String(guild.id), selected.id);
+    return selected;
+}
+
+function createReminderComponents(guild, roleName, voiceChannel) {
+    const accentColor = getGuildBannerHexFast(guild, colorManager.getColor?.() || '#5865F2');
+    const iconUrl = guild.iconURL?.({ extension: 'png', size: 128 });
+    const header = new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent('## Remind'));
+    const container = new ContainerBuilder()
+        .setAccentColor(colorToNumber(accentColor, 0x5865F2));
+    if (iconUrl) {
+        header.setThumbnailAccessory(new ThumbnailBuilder()
+            .setURL(iconUrl)
+            .setDescription('Server icon'));
+        container.addSectionComponents(header);
+    } else {
+        container.addTextDisplayComponents(new TextDisplayBuilder().setContent('## Remind'));
+    }
+
+    const timestamp = new Intl.DateTimeFormat('ar-SA-u-ca-gregory', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+        timeZone: 'Asia/Riyadh'
+    }).format(new Date());
+    container.addSeparatorComponents(new SeparatorBuilder())
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(
+            'متى ناوي تخش الفويسات؟ نحتاج تفاعلك بالفويسات لاهنت'
+        ))
+        .addSeparatorComponents(new SeparatorBuilder())
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(
+            `### To\n${String(roleName || 'Admins').slice(0, 100)}`
+        ))
+        .addSeparatorComponents(new SeparatorBuilder())
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# By Ahmed · 🕒 ${timestamp}`));
+
+    const components = [];
+    if (voiceChannel) {
+        const joinButton = new ButtonBuilder()
+            .setLabel('Join')
+            .setStyle(ButtonStyle.Link)
+            .setURL(`https://discord.com/channels/${guild.id}/${voiceChannel.id}`);
+        components.push(new ActionRowBuilder().addComponents(joinButton));
+    }
+    components.push(container);
+    return components;
+}
+
+/**
+ * Fetches only the activity fields used by the rooms leaderboard. The old
+ * implementation issued several DB requests for every member; this performs
+ * three bounded queries per up-to-300 members instead.
+ */
+async function loadActivitiesForMembers(memberEntries, dbManager = null) {
+    dbManager = dbManager || require('./database').getDatabase();
+    const entries = Array.from(memberEntries || []).filter(([, member]) => member?.id && !member.user?.bot);
+    const activitiesById = new Map();
+    const voiceSessions = (global.client && global.client.voiceSessions) || new Map();
+
+    for (let offset = 0; offset < entries.length; offset += ACTIVITY_QUERY_BATCH_SIZE) {
+        const batch = entries.slice(offset, offset + ACTIVITY_QUERY_BATCH_SIZE);
+        const ids = batch.map(([userId]) => String(userId));
+        const inClause = ids.map(() => '?').join(', ');
+        const requestedRows = placeholders(ids.length);
+
+        const [totals, lastVoices, lastMessages] = await Promise.all([
+            dbManager.all(
+                `SELECT user_id, total_messages, total_voice_time FROM user_totals WHERE user_id IN (${inClause})`,
+                ids
+            ),
+            dbManager.all(
+                `WITH requested(user_id) AS (VALUES ${requestedRows})
+                 SELECT requested.user_id, voice.end_time, voice.channel_name
+                 FROM requested
+                 LEFT JOIN voice_sessions AS voice ON voice.id = (
+                     SELECT latest.id FROM voice_sessions AS latest
+                     WHERE latest.user_id = requested.user_id
+                     ORDER BY latest.end_time DESC, latest.id DESC
+                     LIMIT 1
+                 )`,
+                ids
+            ),
+            dbManager.all(
+                `WITH requested(user_id) AS (VALUES ${requestedRows})
+                 SELECT requested.user_id, channel.last_message, channel.channel_name
+                 FROM requested
+                 LEFT JOIN message_channels AS channel ON channel.rowid = (
+                     SELECT latest.rowid FROM message_channels AS latest
+                     WHERE latest.user_id = requested.user_id
+                     ORDER BY latest.last_message DESC, latest.rowid DESC
+                     LIMIT 1
+                 )`,
+                ids
+            )
+        ]);
+
+        const totalsById = new Map((totals || []).map(row => [String(row.user_id), row]));
+        const voicesById = new Map((lastVoices || []).map(row => [String(row.user_id), row]));
+        const messagesById = new Map((lastMessages || []).map(row => [String(row.user_id), row]));
+
+        for (const [userIdValue, member] of batch) {
+            const userId = String(userIdValue);
+            const totalsRow = totalsById.get(userId) || {};
+            const voiceRow = voicesById.get(userId) || {};
+            const messageRow = messagesById.get(userId) || {};
+            const session = voiceSessions.get(userId);
+            let liveDuration = 0;
+
+            if (session && !session.isAFK) {
+                const liveStart = session.lastTrackedTime || session.startTime || session.sessionStartTime;
+                if (Number.isFinite(Number(liveStart))) {
+                    liveDuration = Math.max(0, Date.now() - Number(liveStart));
+                }
+            }
+
+            const activity = {
+                totalMessages: Number(totalsRow.total_messages) || 0,
+                totalVoiceTime: (Number(totalsRow.total_voice_time) || 0) + liveDuration,
+                lastVoiceTime: voiceRow.end_time ?? null,
+                lastVoiceChannel: voiceRow.channel_name ?? null,
+                lastMessageTime: messageRow.last_message ?? null,
+                lastMessageChannel: messageRow.channel_name ?? null
+            };
+
+            activitiesById.set(userId, {
+                member,
+                activity,
+                totalActivity: activity.totalMessages + (activity.totalVoiceTime / 60000),
+                xp: Math.floor(activity.totalMessages / 10)
+            });
+        }
+    }
+
+    return [...activitiesById.values()].sort((a, b) => b.totalActivity - a.totalActivity);
+}
+
+async function sendNotifications({ interaction, guild, roleName, members, voiceChannels }) {
+    const guildId = String(guild.id);
+    if (activeNotificationGuilds.has(guildId)) {
+        await interaction.followUp({ content: '⏳ توجد عملية تنبيه أخرى جارية في هذا السيرفر؛ لم أبدأ عملية ثانية.', ephemeral: true }).catch(() => {});
+        return { busy: true };
+    }
+    activeNotificationGuilds.add(guildId);
+
+    const eligibleMembers = members.filter(member => !member.voice?.channelId);
+    const skippedCount = members.length - eligibleMembers.length;
+    const voiceChannel = chooseVoiceChannel(guild, voiceChannels);
+    const components = createReminderComponents(guild, roleName, voiceChannel);
+    let successCount = 0;
+    let failedCount = 0;
+    let rateLimitedCount = 0;
+    let processedCount = 0;
+    let statusMessage;
+    let stoppedByRateLimit = false;
+    let unprocessedCount = 0;
+    const buildStatus = (heading, includePrivacyNote = false) => [
+        heading,
+        `Sended to : ${successCount}/${eligibleMembers.length}`,
+        `Done : ${processedCount}`,
+        `Failed : ${failedCount}`,
+        `Skipped : ${skippedCount}`,
+        `Rate Limited : ${rateLimitedCount}`,
+        stoppedByRateLimit ? `Unprocessed : ${unprocessedCount}` : '',
+        `Total : ${members.length}`,
+        voiceChannel ? `Join Room : ${voiceChannel.name}` : 'Join Room : لا يوجد روم صوتي عام متاح',
+        includePrivacyNote ? 'لن تُرسل الرسالة لمن لا يستقبل الخاص.' : ''
+    ].filter(Boolean).join('\n');
+
+    try {
+        statusMessage = await interaction.followUp({
+            content: buildStatus('⏳ **ROOMS REMINDER**', true),
+            ephemeral: true,
+            fetchReply: true
+        });
+
+        for (const member of eligibleMembers) {
+            let blockedByRateLimit = false;
+            let stopAfterCurrent = false;
+
+            try {
+                await member.send({
+                    components,
+                    flags: MessageFlags.IsComponentsV2,
+                    allowedMentions: { parse: [] }
+                });
+                successCount += 1;
+            } catch (error) {
+                if (Number(error?.code) === 50007 || Number(error?.rawError?.code) === 50007) {
+                    // The user's privacy settings do not allow DMs; count without logging per recipient.
+                    failedCount += 1;
+                } else if (isRateLimitError(error)) {
+                    blockedByRateLimit = true;
+                    rateLimitedCount += 1;
+                    const retryAfterMs = getRetryAfterMs(error);
+                    await wait(retryAfterMs);
+                    try {
+                        await member.send({ components, flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } });
+                        successCount += 1;
+                    } catch (retryError) {
+                        if (isRateLimitError(retryError)) {
+                            rateLimitedCount += 1;
+                            stoppedByRateLimit = true;
+                            stopAfterCurrent = true;
+                        } else {
+                            failedCount += 1;
+                        }
+                    }
+                } else {
+                    failedCount += 1;
+                    if (failedCount <= 3) {
+                        console.warn(`rooms: تعذر إرسال تنبيه خاص (${error?.code || error?.status || 'خطأ'}): ${error?.message || 'unknown error'}`);
+                    }
+                }
+            }
+
+            processedCount += 1;
+            if (stopAfterCurrent) {
+                unprocessedCount = eligibleMembers.length - processedCount;
+            }
+            if (statusMessage && (processedCount % PROGRESS_EVERY === 0 || processedCount === eligibleMembers.length || stopAfterCurrent)) {
+                await statusMessage.edit({
+                    content: buildStatus(stoppedByRateLimit ? '⛔ **STOPPED SAFELY**' : '⏳ **IN PROGRESS**')
+                }).catch(() => {});
+            }
+
+            if (stopAfterCurrent) break;
+
+            // Pace each operation; discord.js also applies its route/global REST rate-limit queue.
+            if (processedCount < eligibleMembers.length && !blockedByRateLimit) {
+                await wait(DM_INTERVAL_MS);
+            }
+        }
+
+        const percentage = Math.round((successCount / Math.max(eligibleMembers.length, 1)) * 100);
+        const finalMessage = `${buildStatus(stoppedByRateLimit ? '⛔ **STOPPED SAFELY**' : '✅ **DONE**')}\nSuccess Rate : ${percentage}%`;
+
+        if (statusMessage) await statusMessage.edit({ content: finalMessage }).catch(() => {});
+        else await interaction.followUp({ content: finalMessage, ephemeral: true });
+
+        return { successCount, failedCount, skippedCount, rateLimitedCount };
+    } catch (error) {
+        console.error('rooms: فشل سير عملية الإشعارات:', error?.message || error);
+        unprocessedCount = Math.max(0, eligibleMembers.length - processedCount);
+        const failureMessage = buildStatus('❌ **STOPPED SAFELY**');
+        if (statusMessage) await statusMessage.edit({ content: failureMessage }).catch(() => {});
+        else await interaction.followUp({ content: failureMessage, ephemeral: true }).catch(() => {});
+        return { successCount, failedCount, skippedCount, rateLimitedCount, error };
+    } finally {
+        activeNotificationGuilds.delete(guildId);
+    }
+}
+
+module.exports = {
+    loadActivitiesForMembers,
+    sendNotifications,
+    getJoinableVoiceChannels
+};

@@ -1,10 +1,20 @@
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const colorManager = require('../utils/colorManager.js');
 const { isUserBlocked } = require('./block.js');
-const moment = require('moment-timezone');
 const allowStore = require('../utils/allowStore');
+const roomsActivity = require('../utils/roomsActivity');
 
 const name = 'rooms';
+const monitoredRestInstances = new WeakSet();
+
+function attachRateLimitMonitor(client) {
+    const rest = client?.rest;
+    if (!rest || typeof rest.on !== 'function' || monitoredRestInstances.has(rest)) return;
+    monitoredRestInstances.add(rest);
+    rest.on('rateLimited', info => {
+        console.warn(`[Discord REST rate limit] scope=${info?.scope || 'unknown'} global=${Boolean(info?.global)} retryAfter=${Number(info?.retryAfter) || 0}ms route=${info?.route || 'unknown'} method=${info?.method || 'unknown'}`);
+    });
+}
 
 function formatTimeSince(timestamp) {
     if (!timestamp) return 'No Data';
@@ -65,14 +75,22 @@ function findBestMemberMatch(members, searchTerm) {
         || members.find(member => getDisplayName(member).includes(normalizedSearch) || getUsername(member).includes(normalizedSearch));
 }
 
-async function mapWithConcurrency(items, limit, mapper) {
-    const results = [];
-    for (let i = 0; i < items.length; i += limit) {
-        const batch = items.slice(i, i + limit);
-        const batchResults = await Promise.all(batch.map(mapper));
-        results.push(...batchResults);
+async function loadGuildMemberCache(guild) {
+    let members = guild.members.cache;
+    let error = null;
+    const expectedCount = Number(guild.memberCount) || 0;
+
+    if (expectedCount > 0 && members.size < expectedCount) {
+        try {
+            // Presences are unnecessary for the rooms report; omitting them reduces payload and work.
+            members = await guild.members.fetch({ withPresences: false });
+        } catch (fetchError) {
+            error = fetchError;
+            console.warn('rooms: تعذر إكمال كاش أعضاء السيرفر؛ سيتم استخدام الأعضاء المحمّلين:', fetchError.message);
+        }
     }
-    return results;
+
+    return { members, error };
 }
 
 async function getUserActivity(userId) {
@@ -135,6 +153,7 @@ async function getUserActivity(userId) {
 }
 
 async function execute(message, args, { client, BOT_OWNERS, ADMIN_ROLES }) {
+    attachRateLimitMonitor(client);
     if (isUserBlocked(message.author.id)) {
         const blockedEmbed = colorManager.createEmbed()
             .setDescription('**🚫 أنت محظور من استخدام أوامر البوت**\n**للاستفسار، تواصل مع إدارة السيرفر**')
@@ -264,34 +283,32 @@ async function showAdminRolesActivity(message, client, ADMIN_ROLES) {
             return;
         }
 
-        // Role.members يعرض الأعضاء الموجودين في الكاش فقط. اسحب أعضاء السيرفر
-        // أولاً كي تظهر كل عضوية الرولات، ثم استخدم الكاش كخيار احتياطي إن تعذر ذلك.
-        let fetchedMembers = null;
-        let memberFetchError = null;
-        try {
-            fetchedMembers = await message.guild.members.fetch();
-        } catch (error) {
-            memberFetchError = error;
-            console.warn('تعذر جلب كامل أعضاء السيرفر لعرض rooms admin؛ سيتم عرض الأعضاء الموجودين في الكاش فقط:', error.message);
-        }
+        // Reuse the complete cache when available; fetch members once, without presences, otherwise.
+        const [memberCacheResult, voiceChannels] = await Promise.all([
+            loadGuildMemberCache(message.guild),
+            Promise.resolve().then(() => roomsActivity.getJoinableVoiceChannels(message.guild))
+        ]);
+        const { members: fetchedMembers, error: memberFetchError } = memberCacheResult;
+        const roles = await Promise.all(adminRoleIds.map(async roleId => {
+            try {
+                return message.guild.roles.cache.get(roleId) || await message.guild.roles.fetch(roleId);
+            } catch (error) {
+                console.warn(`rooms: تعذر جلب الرول ${roleId}:`, error.message);
+                return null;
+            }
+        }));
 
         // جمع جميع الأعضاء من جميع رولات الأدمن وإزالة التكرار بين الرولات
         const allAdminMembers = new Map();
 
-        for (const roleId of adminRoleIds) {
-            try {
-                const role = await message.guild.roles.fetch(roleId);
-                if (!role) continue;
-                const roleMembers = fetchedMembers
-                    ? fetchedMembers.filter(member => member.roles.cache.has(role.id))
-                    : role.members;
-                for (const [memberId, member] of roleMembers) {
-                    if (!member.user?.bot) {
-                        allAdminMembers.set(memberId, member);
-                    }
+        for (const role of roles.filter(Boolean)) {
+            const roleMembers = fetchedMembers
+                ? fetchedMembers.filter(member => member.roles.cache.has(role.id))
+                : role.members;
+            for (const [memberId, member] of roleMembers) {
+                if (!member.user?.bot) {
+                    allAdminMembers.set(memberId, member);
                 }
-            } catch (error) {
-                console.error(`خطأ في جلب الرول ${roleId}:`, error);
             }
         }
 
@@ -306,19 +323,7 @@ async function showAdminRolesActivity(message, client, ADMIN_ROLES) {
         }
 
         const memberEntries = [...allAdminMembers.entries()];
-        const memberActivities = (await mapWithConcurrency(memberEntries, 10, async ([userId, member]) => {
-            const activity = await getUserActivity(userId);
-            const totalActivity = activity.totalMessages + (activity.totalVoiceTime / 60000);
-
-            return {
-                member: member,
-                activity: activity,
-                totalActivity: totalActivity,
-                xp: Math.floor(activity.totalMessages / 10)
-            };
-        })).filter(Boolean);
-
-        memberActivities.sort((a, b) => b.totalActivity - a.totalActivity);
+        const memberActivities = await roomsActivity.loadActivitiesForMembers(memberEntries);
 
         let currentPage = 0;
         const itemsPerPage = 10;
@@ -435,23 +440,10 @@ async function showAdminRolesActivity(message, client, ADMIN_ROLES) {
                     if (interaction.replied || interaction.deferred) return;
                     
                     // فلترة الأعضاء - استبعاد الموجودين في الرومات الصوتية
-                    const membersToMention = [];
-                    for (const data of memberActivities) {
-                        try {
-                            const freshMember = await message.guild.members.fetch(data.member.id, { force: true });
-                            const isInVoice = freshMember.voice && 
-                                            freshMember.voice.channelId && 
-                                            freshMember.voice.channel !== null &&
-                                            message.guild.channels.cache.has(freshMember.voice.channelId);
-                            
-                            if (!isInVoice) {
-                                membersToMention.push(data.member.id);
-                            }
-                        } catch (error) {
-                            // إذا فشل جلب العضو، نضيفه للقائمة احتياطياً
-                            membersToMention.push(data.member.id);
-                        }
-                    }
+                    // Voice state is already available on the loaded member cache; avoid one REST fetch per person.
+                    const membersToMention = memberActivities
+                        .filter(data => !data.member.voice?.channelId)
+                        .map(data => data.member.id);
                     
                     // تقسيم المنشنات إلى مجموعات لتجنب تجاوز حد 2000 حرف
                     const mentions = membersToMention.map(id => `<@${id}>`);
@@ -527,147 +519,13 @@ async function showAdminRolesActivity(message, client, ADMIN_ROLES) {
                             components: updatedButtons
                         });
 
-                        await interaction.followUp({
-                            content: '<:emoji_53:1430733925227171980>',
-                            ephemeral: true
+                        await roomsActivity.sendNotifications({
+                            interaction,
+                            guild: message.guild,
+                            roleName: 'Admins',
+                            members: memberActivities.map(data => data.member),
+                            voiceChannels
                         });
-
-                        let successCount = 0;
-                        let failCount = 0;
-                        let skippedCount = 0;
-                        let rateLimitedCount = 0;
-                        let processedCount = 0;
-
-                        // نظام Batching - معالجة 5 أعضاء في كل دفعة
-                        const BATCH_SIZE = 5;
-                        const BATCH_DELAY = 3000; // 3 ثواني بين كل دفعة
-                        const MESSAGE_DELAY = 1200; // 1.2 ثانية بين كل رسالة
-                        const MAX_RETRIES = 2;
-
-                        // تقسيم الأعضاء إلى دفعات
-                        const batches = [];
-                        for (let i = 0; i < memberActivities.length; i += BATCH_SIZE) {
-                            batches.push(memberActivities.slice(i, i + BATCH_SIZE));
-                        }
-
-                        console.log(`📦 تم تقسيم ${memberActivities.length} عضو إلى ${batches.length} دفعة`);
-
-                        // دالة لإرسال رسالة مع إعادة محاولة
-                        async function sendDMWithRetry(member, embed, retries = MAX_RETRIES) {
-                            for (let attempt = 0; attempt <= retries; attempt++) {
-                                try {
-                                    await member.send({ embeds: [embed] });
-                                    return { success: true };
-                                } catch (error) {
-                                    if (error.code === 429) {
-                                        const retryAfter = error.retry_after || 2;
-                                        console.warn(`⏳ Rate limit - انتظار ${retryAfter}s قبل إعادة المحاولة ${attempt + 1}/${retries}`);
-                                        if (attempt < retries) {
-                                            await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
-                                            continue;
-                                        }
-                                        return { success: false, rateLimited: true };
-                                    } else if (error.code === 50007) {
-                                        // Cannot send messages to this user
-                                        return { success: false, cannotDM: true };
-                                    } else {
-                                        return { success: false, error: error.message };
-                                    }
-                                }
-                            }
-                            return { success: false, rateLimited: true };
-                        }
-
-                        // معالجة كل دفعة
-                        for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
-                            const batch = batches[batchIndex];
-                            console.log(`📨 معالجة الدفعة ${batchIndex + 1}/${batches.length} (${batch.length} أعضاء)`);
-
-                            // تحديث الرسالة المؤقتة كل 3 دفعات
-                            if (batchIndex % 3 === 0) {
-                                try {
-                                    await interaction.editReply({
-                                        content: `<:emoji_53:1430733925227171980>` ,
-                                                
-                                        ephemeral: true
-                                    }).catch(() => {});
-                                } catch (e) {}
-                            }
-
-                            for (const data of batch) {
-                                try {
-                                    const freshMember = await message.guild.members.fetch(data.member.id, { force: true });
-
-                                    const isInVoice = freshMember.voice && 
-                                                    freshMember.voice.channelId && 
-                                                    freshMember.voice.channel !== null &&
-                                                    message.guild.channels.cache.has(freshMember.voice.channelId);
-
-                                    if (isInVoice) {
-                                        skippedCount++;
-                                        const channelName = freshMember.voice.channel?.name || 'Unknown';
-                                        console.log(`⏭️ تم استبعاد ${freshMember.displayName} لأنه في الرومات الصوتية: ${channelName}`);
-                                    } else {
-                                        const dmEmbed = colorManager.createEmbed()
-                                            .setTitle('**تنبيه من إدارة السيرفر**')
-                                            .setDescription(`**🔔 الرجاء التفاعل في الرومات**\n\n**السيرفر :** ${message.guild.name}\n**الفئة :** **Admin Roles**`)
-                                            .setThumbnail(message.guild.iconURL({ dynamic: true }))
-                                            .setFooter({ text: 'By Ahmed.' })
-                                            .setTimestamp();
-
-                                        const result = await sendDMWithRetry(freshMember, dmEmbed);
-                                        
-                                        if (result.success) {
-                                            successCount++;
-                                            console.log(`✅ تم إرسال تنبيه لـ ${freshMember.displayName}`);
-                                        } else if (result.rateLimited) {
-                                            rateLimitedCount++;
-                                            console.warn(`⚠️ Rate limited - ${freshMember.displayName}`);
-                                        } else if (result.cannotDM) {
-                                            failCount++;
-                                            console.error(`❌ DMs مغلقة - ${freshMember.displayName}`);
-                                        } else {
-                                            failCount++;
-                                            console.error(`❌ فشل الإرسال - ${freshMember.displayName}: ${result.error}`);
-                                        }
-
-                                        // تأخير بين كل رسالة
-                                        await new Promise(resolve => setTimeout(resolve, MESSAGE_DELAY));
-                                    }
-
-                                    processedCount++;
-                                } catch (error) {
-                                    failCount++;
-                                    processedCount++;
-                                    console.error(`❌ فشل معالجة العضو ${data.member.displayName}:`, error.message);
-                                }
-                            }
-
-                            // تأخير بين الدفعات (ما عدا الدفعة الأخيرة)
-                            if (batchIndex < batches.length - 1) {
-                                console.log(`⏸️ انتظار ${BATCH_DELAY / 1000}s قبل الدفعة التالية...`);
-                                await new Promise(resolve => setTimeout(resolve, BATCH_DELAY));
-                            }
-                        }
-
-                        const finalMessage = `** Finished ** \n\n` +
-                            `**<:emoji_51:1430733243140931645> sended to :** ${successCount}\n` +
-                            `**<:emoji_2:1430777126570688703> failed to :** ${failCount}\n` +
-                            `**<:emoji_2:1430777099744055346> in rooms :** ${skippedCount}\n` +
-                            (rateLimitedCount > 0 ? `**<:emoji_53:1430733925227171980> Rate Limited :** ${rateLimitedCount}\n` : '') +
-                            `\n**<:emoji_52:1430734346461122654> members :** ${memberActivities.length}\n` +
-                            `**<:emoji_51:1430733172710183103> Final :** ${Math.round((successCount / Math.max(memberActivities.length - skippedCount, 1)) * 100)}%`;
-
-                        try {
-                            await interaction.followUp({
-                                content: finalMessage,
-                                ephemeral: true
-                            });
-                        } catch (error) {
-                            console.error('خطأ في إرسال الرسالة النهائية:', error);
-                        }
-
-                        console.log('✅ تم الانتهاء من إرسال التنبيهات بنجاح');
                     } catch (notifyError) {
                         console.error('❌ خطأ في معالج التنبيه:', notifyError);
                         try {
@@ -703,7 +561,12 @@ async function showAdminRolesActivity(message, client, ADMIN_ROLES) {
 
 async function showRoleActivity(message, role, client) {
     try {
-        const members = role.members;
+        const [memberCacheResult, voiceChannels] = await Promise.all([
+            loadGuildMemberCache(message.guild),
+            Promise.resolve().then(() => roomsActivity.getJoinableVoiceChannels(message.guild))
+        ]);
+        const { members: guildMembers, error: memberFetchError } = memberCacheResult;
+        const members = guildMembers.filter(member => member.roles.cache.has(role.id));
 
         if (members.size === 0) {
             const embed = colorManager.createEmbed()
@@ -714,19 +577,7 @@ async function showRoleActivity(message, role, client) {
         }
 
         const memberEntries = [...members.entries()].filter(([, member]) => !member.user.bot);
-        const memberActivities = (await mapWithConcurrency(memberEntries, 10, async ([userId, member]) => {
-            const activity = await getUserActivity(userId);
-            const totalActivity = activity.totalMessages + (activity.totalVoiceTime / 60000);
-
-            return {
-                member: member,
-                activity: activity,
-                totalActivity: totalActivity,
-                xp: Math.floor(activity.totalMessages / 10)
-            };
-        })).filter(Boolean);
-
-        memberActivities.sort((a, b) => b.totalActivity - a.totalActivity);
+        const memberActivities = await roomsActivity.loadActivitiesForMembers(memberEntries);
 
         let currentPage = 0;
         const itemsPerPage = 10;
@@ -739,7 +590,7 @@ async function showRoleActivity(message, role, client) {
 
             const embed = colorManager.createEmbed()
                 .setTitle(`**Rooms : ${role.name}**`)
-                .setDescription(`** All members :** ${memberActivities.length}`)
+                .setDescription(`** All members :** ${memberActivities.length}${memberFetchError ? '\n\n⚠️ تعذر تحميل قائمة السيرفر كاملة؛ المعروض هو الأعضاء المتاحون في الكاش.' : ''}`)
                 .setFooter({ text: `By Ahmed. | صفحة ${page + 1} من ${totalPages}`, iconURL: message.guild.iconURL({ dynamic: true }) })
                 .setTimestamp();
 
@@ -843,23 +694,10 @@ async function showRoleActivity(message, role, client) {
                     if (interaction.replied || interaction.deferred) return;
                     
                     // فلترة الأعضاء - استبعاد الموجودين في الرومات الصوتية
-                    const membersToMention = [];
-                    for (const data of memberActivities) {
-                        try {
-                            const freshMember = await message.guild.members.fetch(data.member.id, { force: true });
-                            const isInVoice = freshMember.voice && 
-                                            freshMember.voice.channelId && 
-                                            freshMember.voice.channel !== null &&
-                                            message.guild.channels.cache.has(freshMember.voice.channelId);
-                            
-                            if (!isInVoice) {
-                                membersToMention.push(data.member.id);
-                            }
-                        } catch (error) {
-                            // إذا فشل جلب العضو، نضيفه للقائمة احتياطياً
-                            membersToMention.push(data.member.id);
-                        }
-                    }
+                    // Voice state is already available on the loaded member cache; avoid one REST fetch per person.
+                    const membersToMention = memberActivities
+                        .filter(data => !data.member.voice?.channelId)
+                        .map(data => data.member.id);
                     
                     // تقسيم المنشنات إلى مجموعات لتجنب تجاوز حد 2000 حرف
                     const mentions = membersToMention.map(id => `<@${id}>`);
@@ -932,146 +770,13 @@ async function showRoleActivity(message, role, client) {
                             components: updatedButtons
                         });
 
-                        // إرسال رسالة مخفية للمستخدم
-                        await interaction.followUp({
-                            content: '<:emoji_53:1430733925227171980>',
-                            ephemeral: true
+                        await roomsActivity.sendNotifications({
+                            interaction,
+                            guild: message.guild,
+                            roleName: role.name,
+                            members: memberActivities.map(data => data.member),
+                            voiceChannels
                         });
-
-                        let successCount = 0;
-                        let failCount = 0;
-                        let skippedCount = 0;
-                        let rateLimitedCount = 0;
-                        let processedCount = 0;
-
-                        // نظام Batching - معالجة 5 أعضاء في كل دفعة
-                        const BATCH_SIZE = 5;
-                        const BATCH_DELAY = 3000; // 3 ثواني بين كل دفعة
-                        const MESSAGE_DELAY = 1200; // 1.2 ثانية بين كل رسالة
-                        const MAX_RETRIES = 2;
-
-                        // تقسيم الأعضاء إلى دفعات
-                        const batches = [];
-                        for (let i = 0; i < memberActivities.length; i += BATCH_SIZE) {
-                            batches.push(memberActivities.slice(i, i + BATCH_SIZE));
-                        }
-
-                        console.log(`📦 تم تقسيم ${memberActivities.length} عضو إلى ${batches.length} دفعة`);
-
-                        // دالة لإرسال رسالة مع إعادة محاولة
-                        async function sendDMWithRetry(member, embed, retries = MAX_RETRIES) {
-                            for (let attempt = 0; attempt <= retries; attempt++) {
-                                try {
-                                    await member.send({ embeds: [embed] });
-                                    return { success: true };
-                                } catch (error) {
-                                    if (error.code === 429) {
-                                        const retryAfter = error.retry_after || 2;
-                                        console.warn(`⏳ Rate limit - انتظار ${retryAfter}s قبل إعادة المحاولة ${attempt + 1}/${retries}`);
-                                        if (attempt < retries) {
-                                            await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
-                                            continue;
-                                        }
-                                        return { success: false, rateLimited: true };
-                                    } else if (error.code === 50007) {
-                                        return { success: false, cannotDM: true };
-                                    } else {
-                                        return { success: false, error: error.message };
-                                    }
-                                }
-                            }
-                            return { success: false, rateLimited: true };
-                        }
-
-                        // معالجة كل دفعة
-                        for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
-                            const batch = batches[batchIndex];
-                            console.log(`📨 معالجة الدفعة ${batchIndex + 1}/${batches.length} (${batch.length} أعضاء)`);
-
-                            // تحديث الرسالة المؤقتة كل 3 دفعات
-                            if (batchIndex % 3 === 0) {
-                                try {
-                                    await interaction.editReply({
-                                        content: `<:emoji_53:1430733925227171980>`,
-                                        ephemeral: true
-                                    }).catch(() => {});
-                                } catch (e) {}
-                            }
-
-                            for (const data of batch) {
-                                try {
-                                    const freshMember = await message.guild.members.fetch(data.member.id, { force: true });
-
-                                    const isInVoice = freshMember.voice && 
-                                                    freshMember.voice.channelId && 
-                                                    freshMember.voice.channel !== null &&
-                                                    message.guild.channels.cache.has(freshMember.voice.channelId);
-
-                                    if (isInVoice) {
-                                        skippedCount++;
-                                        const channelName = freshMember.voice.channel?.name || 'Unknown';
-                                        console.log(`⏭️ تم استبعاد ${freshMember.displayName} لأنه في الرومات الصوتية: ${channelName}`);
-                                    } else {
-                                        const dmEmbed = colorManager.createEmbed()
-                                            .setTitle('**تنبيه من إدارة السيرفر**')
-                                            .setDescription(`**🔔 الرجاء التفاعل في الرومات**\n\n**السيرفر :** ${message.guild.name}\n**الرول :** **${role.name}**`)
-                                            .setThumbnail(message.guild.iconURL({ dynamic: true }))
-                                            .setFooter({ text: 'By Ahmed.' })
-                                            .setTimestamp();
-
-                                        const result = await sendDMWithRetry(freshMember, dmEmbed);
-                                        
-                                        if (result.success) {
-                                            successCount++;
-                                            console.log(`✅ تم إرسال تنبيه لـ ${freshMember.displayName}`);
-                                        } else if (result.rateLimited) {
-                                            rateLimitedCount++;
-                                            console.warn(`⚠️ Rate limited - ${freshMember.displayName}`);
-                                        } else if (result.cannotDM) {
-                                            failCount++;
-                                            console.error(`❌ DMs مغلقة - ${freshMember.displayName}`);
-                                        } else {
-                                            failCount++;
-                                            console.error(`❌ فشل الإرسال - ${freshMember.displayName}: ${result.error}`);
-                                        }
-
-                                        // تأخير بين كل رسالة
-                                        await new Promise(resolve => setTimeout(resolve, MESSAGE_DELAY));
-                                    }
-
-                                    processedCount++;
-                                } catch (error) {
-                                    failCount++;
-                                    processedCount++;
-                                    console.error(`❌ فشل معالجة العضو ${data.member.displayName}:`, error.message);
-                                }
-                            }
-
-                            // تأخير بين الدفعات (ما عدا الدفعة الأخيرة)
-                            if (batchIndex < batches.length - 1) {
-                                console.log(`⏸️ انتظار ${BATCH_DELAY / 1000}s قبل الدفعة التالية...`);
-                                await new Promise(resolve => setTimeout(resolve, BATCH_DELAY));
-                            }
-                        }
-
-                        const finalMessage =` ** Finished ** \n\n `+
-                            `**<:emoji_51:1430733243140931645> sended to :** ${successCount}\n` +
-                            `**<:emoji_2:1430777126570688703> failed to :** ${failCount}\n` +
-                            `**<:emoji_2:1430777099744055346> in rooms :** ${skippedCount}\n` +
-                            (rateLimitedCount > 0 ? `**<:emoji_53:1430733925227171980> Rate Limited :** ${rateLimitedCount}\n` : '') +
-                            `\n**<:emoji_52:1430734346461122654> members :** ${memberActivities.length}\n` +
-                            `**<:emoji_51:1430733172710183103> Final :** ${Math.round((successCount / Math.max(memberActivities.length - skippedCount, 1)) * 100)}%`;
-
-                        try {
-                            await interaction.followUp({
-                                content: finalMessage,
-                                ephemeral: true
-                            });
-                        } catch (error) {
-                            console.error('خطأ في إرسال الرسالة النهائية:', error);
-                        }
-
-                        console.log('✅ تم الانتهاء من إرسال التنبيهات بنجاح');
                     } catch (notifyError) {
                         console.error('❌ خطأ في معالج التنبيه:', notifyError);
                         try {
