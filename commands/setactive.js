@@ -242,6 +242,7 @@ function buildPanelComponents(guild, settings) {
                 return option;
             }));
         rows.push(new ActionRowBuilder().addComponents(menu));
+        rows.push(new ActionRowBuilder().addComponents(conditionsButton()));
     } else if (app.displayType === 'buttons' && roles.length > 0) {
         const chunks = [];
         const visibleRoles = roles.slice(0, 24); // 25 component slots total; reserve one for the conditions button.
