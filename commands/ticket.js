@@ -5,6 +5,7 @@ const {
   ButtonBuilder,
   ButtonStyle,
   StringSelectMenuBuilder,
+  ComponentType,
   ChannelType,
   PermissionFlagsBits,
   ModalBuilder,
@@ -4497,7 +4498,16 @@ async function closeTicketCoreUnsafe({
   const componentUpdateTask = interaction?.message?.editable && interaction.message?.components?.length
     ? (async () => {
       const disabledRows = interaction.message.components.map((row) => {
-        const disabledComponents = row.components.map((component) => ButtonBuilder.from(component).setDisabled(true));
+        const disabledComponents = row.components.map((component) => {
+          const componentType = component.type ?? component.data?.type ?? component.toJSON().type;
+          if (componentType === ComponentType.Button) {
+            return ButtonBuilder.from(component).setDisabled(true);
+          }
+          if (componentType === ComponentType.StringSelect) {
+            return StringSelectMenuBuilder.from(component).setDisabled(true);
+          }
+          return component;
+        });
         return new ActionRowBuilder().addComponents(disabledComponents);
       });
       await interaction.message.edit({ components: disabledRows });

@@ -416,8 +416,8 @@ async function handleInteraction(interaction, context) {
                 if (sourceMessageId && sourceMessageId !== 'unknown' && interaction.channel) {
                     const originalMessage = await interaction.channel.messages.fetch(sourceMessageId).catch(() => null);
                     if (originalMessage) {
-                        const originalEmbed = originalMessage.embeds[0];
-                        await originalMessage.edit({ embeds: [originalEmbed], components: [disabledRowOriginal] }).catch(err => console.error('Failed to edit original message:', err));
+                        // Update only the components; reserializing a legacy embed can fail Discord validation.
+                        await originalMessage.edit({ components: [disabledRowOriginal] }).catch(err => console.error('Failed to edit original message:', err));
                     }
                 }
             } catch (error) {
