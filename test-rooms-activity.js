@@ -90,9 +90,15 @@ async function main() {
         const statusEdits = [];
         let initialStatus = '';
         const interaction = {
+            webhook: {
+                async editMessage(messageId, payload) {
+                    assert.equal(messageId, 'status-message');
+                    statusEdits.push(payload.content);
+                }
+            },
             async followUp(payload) {
                 initialStatus = payload.content;
-                return { async edit(payload) { statusEdits.push(payload.content); } };
+                return { id: 'status-message', async edit() { throw new Error('must use interaction webhook'); } };
             }
         };
         const notificationResults = await sendNotifications({
@@ -139,8 +145,14 @@ async function main() {
         let secondMemberAttempted = false;
         const rateLimitResult = await sendNotifications({
             interaction: {
+                webhook: {
+                    async editMessage(messageId, payload) {
+                        assert.equal(messageId, 'rate-status-message');
+                        stoppedStatusEdits.push(payload.content);
+                    }
+                },
                 async followUp() {
-                    return { async edit(payload) { stoppedStatusEdits.push(payload.content); } };
+                    return { id: 'rate-status-message', async edit() { throw new Error('must use interaction webhook'); } };
                 }
             },
             guild: { id: 'guild-rate-limit-test', iconURL: () => null },

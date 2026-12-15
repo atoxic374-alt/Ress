@@ -29,6 +29,16 @@ function wait(milliseconds) {
     return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
+async function editStatusMessage(interaction, statusMessage, content) {
+    if (statusMessage?.id && typeof interaction?.webhook?.editMessage === 'function') {
+        return interaction.webhook.editMessage(statusMessage.id, { content });
+    }
+    if (typeof statusMessage?.edit === 'function') {
+        return statusMessage.edit({ content });
+    }
+    throw new Error('تعذر العثور على مسار صالح لتحديث رسالة تقدم rooms.');
+}
+
 function isRateLimitError(error) {
     return Number(error?.status) === 429
         || Number(error?.code) === 429
@@ -250,8 +260,7 @@ async function sendNotifications({ interaction, guild, roleName, members, voiceC
     try {
         statusMessage = await interaction.followUp({
             content: buildStatus('⏳ **ROOMS REMINDER**', true),
-            ephemeral: true,
-            fetchReply: true
+            ephemeral: true
         });
 
         for (const member of eligibleMembers) {
@@ -299,9 +308,16 @@ async function sendNotifications({ interaction, guild, roleName, members, voiceC
                 unprocessedCount = eligibleMembers.length - processedCount;
             }
             if (statusMessage && (processedCount % PROGRESS_EVERY === 0 || processedCount === eligibleMembers.length || stopAfterCurrent)) {
-                await statusMessage.edit({
-                    content: buildStatus(stoppedByRateLimit ? '⛔ **STOPPED SAFELY**' : '⏳ **IN PROGRESS**')
-                }).catch(() => {});
+                try {
+                    await editStatusMessage(
+                        interaction,
+                        statusMessage,
+                        buildStatus(stoppedByRateLimit ? '⛔ **STOPPED SAFELY**' : '⏳ **IN PROGRESS**')
+                    );
+                    console.info(`rooms: تم تحديث حالة الإرسال ${processedCount}/${eligibleMembers.length}`);
+                } catch (editError) {
+                    console.warn('rooms: تعذر تحديث رسالة التقدم:', editError?.message || editError);
+                }
             }
 
             if (stopAfterCurrent) break;
@@ -315,7 +331,13 @@ async function sendNotifications({ interaction, guild, roleName, members, voiceC
         const percentage = Math.round((successCount / Math.max(eligibleMembers.length, 1)) * 100);
         const finalMessage = `${buildStatus(stoppedByRateLimit ? '⛔ **STOPPED SAFELY**' : '✅ **DONE**')}\nSuccess Rate : ${percentage}%`;
 
-        if (statusMessage) await statusMessage.edit({ content: finalMessage }).catch(() => {});
+        if (statusMessage) {
+            try {
+                await editStatusMessage(interaction, statusMessage, finalMessage);
+            } catch (editError) {
+                console.warn('rooms: تعذر تحديث الحالة النهائية:', editError?.message || editError);
+            }
+        }
         else await interaction.followUp({ content: finalMessage, ephemeral: true });
 
         return { successCount, failedCount, skippedCount, rateLimitedCount };
@@ -323,7 +345,13 @@ async function sendNotifications({ interaction, guild, roleName, members, voiceC
         console.error('rooms: فشل سير عملية الإشعارات:', error?.message || error);
         unprocessedCount = Math.max(0, eligibleMembers.length - processedCount);
         const failureMessage = buildStatus('❌ **STOPPED SAFELY**');
-        if (statusMessage) await statusMessage.edit({ content: failureMessage }).catch(() => {});
+        if (statusMessage) {
+            try {
+                await editStatusMessage(interaction, statusMessage, failureMessage);
+            } catch (editError) {
+                console.warn('rooms: تعذر تحديث حالة الخطأ:', editError?.message || editError);
+            }
+        }
         else await interaction.followUp({ content: failureMessage, ephemeral: true }).catch(() => {});
         return { successCount, failedCount, skippedCount, rateLimitedCount, error };
     } finally {
