@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const {
   responsibilitySourcesDiffer,
   responsibilityAuthorizationSourcesDiffer,
+  buildVacationRoleExclusions,
   buildDesiredRoleAssignments,
   collectActualRoleMemberIds
 } = require('./utils/responsibilityRoleReconciler');
@@ -50,6 +51,27 @@ async function main() {
   assert.deepEqual(
     [...desired.get('responsibility-role')].sort(),
     [U1, U2, U3, U4].sort()
+  );
+
+  const vacationExclusions = buildVacationRoleExclusions({
+    active: {
+      [U1]: { removedRoles: ['responsibility-role'], protectedRoleIds: ['another-role'] },
+      [U5]: { removedRoles: [] }
+    }
+  });
+  assert.deepEqual(
+    [...vacationExclusions.get(U1)].sort(),
+    ['another-role', 'responsibility-role']
+  );
+  const desiredDuringVacation = await buildDesiredRoleAssignments(
+    responsibilities,
+    guild,
+    (_guildId, name) => supervisors[name] || { userIds: [], roleIds: [] },
+    vacationExclusions
+  );
+  assert.deepEqual(
+    [...desiredDuringVacation.get('responsibility-role')].sort(),
+    [U2, U3, U4].sort()
   );
 
   const actualRole = {

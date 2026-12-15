@@ -26,7 +26,24 @@ function responsibilityAuthorizationSourcesDiffer(left, right) {
   return responsibilitySourcesDiffer(project(left), project(right));
 }
 
-async function buildDesiredRoleAssignments(responsibilities, guild, supervisorLookup = getSupervisors) {
+function buildVacationRoleExclusions(vacations) {
+  const exclusions = new Map();
+  for (const [userId, vacation] of Object.entries(vacations?.active || {})) {
+    const roleIds = [
+      ...(Array.isArray(vacation?.removedRoles) ? vacation.removedRoles : []),
+      ...(Array.isArray(vacation?.protectedRoleIds) ? vacation.protectedRoleIds : [])
+    ].map(String);
+    if (roleIds.length) exclusions.set(String(userId), new Set(roleIds));
+  }
+  return exclusions;
+}
+
+async function buildDesiredRoleAssignments(
+  responsibilities,
+  guild,
+  supervisorLookup = getSupervisors,
+  roleExclusionsByUser = new Map()
+) {
   const desiredByRole = new Map();
   const ensureRole = roleId => {
     const id = String(roleId);
@@ -52,7 +69,11 @@ async function buildDesiredRoleAssignments(responsibilities, guild, supervisorLo
 
     for (const responsibilityRoleId of responsibilityRoleIds) {
       const allowed = ensureRole(responsibilityRoleId);
-      for (const userId of desiredUsers) allowed.add(String(userId));
+      for (const userId of desiredUsers) {
+        const userKey = String(userId);
+        if (roleExclusionsByUser.get(userKey)?.has(String(responsibilityRoleId))) continue;
+        allowed.add(userKey);
+      }
     }
   }
 
@@ -72,6 +93,7 @@ module.exports = {
   stableSerialize,
   responsibilitySourcesDiffer,
   responsibilityAuthorizationSourcesDiffer,
+  buildVacationRoleExclusions,
   buildDesiredRoleAssignments,
   collectActualRoleMemberIds
 };

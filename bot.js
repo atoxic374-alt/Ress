@@ -194,6 +194,7 @@ const {
 } = require('./utils/responsibilitiesStore');
 const {
     responsibilityAuthorizationSourcesDiffer,
+    buildVacationRoleExclusions,
     buildDesiredRoleAssignments,
     collectActualRoleMemberIds
 } = require('./utils/responsibilityRoleReconciler');
@@ -1968,7 +1969,14 @@ async function performResponsibilityRoleReconciliation(client) {
         const memberSnapshot = guild.members.cache;
         const memberLookup = new Map(memberSnapshot);
 
-        const desiredByRole = await buildDesiredRoleAssignments(responsibilities, guild);
+        const vacationData = vacationManager.readJson(path.join(dataDir, 'vacations.json'));
+        const vacationRoleExclusions = buildVacationRoleExclusions(vacationData);
+        const desiredByRole = await buildDesiredRoleAssignments(
+            responsibilities,
+            guild,
+            undefined,
+            vacationRoleExclusions
+        );
         const botMember = guild.members.me || await guild.members.fetchMe().catch(() => null);
         if (!botMember?.permissions?.has(PermissionsBitField.Flags.ManageRoles)) {
             console.error(`[RESP-RECONCILE] لا يملك البوت ManageRoles في ${guild.name}؛ تعذر إصلاح رولات المسؤوليات.`);
@@ -4365,6 +4373,10 @@ if (executorMember && !isAllowedExecutor) {
                 `${newMember.guild.id}:${newMember.id}:${roleId}`
             );
             if (responsibilitySyncBypass) continue;
+            if (activeVacation && protectedVacationRoleIds.has(String(roleId))) {
+                console.log(`⏸️ لن يُعاد رول ${role.name} تلقائياً أثناء الإجازة النشطة للمستخدم ${newMember.displayName}.`);
+                continue;
+            }
             const matchingResponsibilities = matchingResponsibilitiesForRole(roleId);
             const authorizedResponsibility = findAuthorizedResponsibility(matchingResponsibilities);
 
