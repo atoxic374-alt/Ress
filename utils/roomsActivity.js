@@ -90,11 +90,21 @@ function createReminderComponents(guild, roleName, voiceChannel) {
         container.addTextDisplayComponents(new TextDisplayBuilder().setContent('## Remind'));
     }
 
-    const timestamp = new Intl.DateTimeFormat('ar-SA-u-ca-gregory', {
-        dateStyle: 'medium',
-        timeStyle: 'short',
+    const now = new Date();
+    const dateLabel = new Intl.DateTimeFormat('en-GB-u-ca-gregory', {
+        weekday: 'short',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
         timeZone: 'Asia/Riyadh'
-    }).format(new Date());
+    }).format(now);
+    const timeLabel = new Intl.DateTimeFormat('en-US-u-ca-gregory', {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+        timeZone: 'Asia/Riyadh'
+    }).format(now);
+    const timestamp = `${dateLabel} · ${timeLabel} (UTC+3)`;
     container.addSeparatorComponents(new SeparatorBuilder())
         .addTextDisplayComponents(new TextDisplayBuilder().setContent(
             'متى ناوي تخش الفويسات؟ نحتاج تفاعلك بالفويسات لاهنت'
@@ -104,9 +114,9 @@ function createReminderComponents(guild, roleName, voiceChannel) {
             `### To\n${String(roleName || 'Admins').slice(0, 100)}`
         ))
         .addSeparatorComponents(new SeparatorBuilder())
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# By Ahmed · 🕒 ${timestamp}`));
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# By Ahmed · ${timestamp}`));
 
-    const components = [];
+    const components = [container];
     if (voiceChannel) {
         const joinButton = new ButtonBuilder()
             .setLabel('Join')
@@ -114,7 +124,6 @@ function createReminderComponents(guild, roleName, voiceChannel) {
             .setURL(`https://discord.com/channels/${guild.id}/${voiceChannel.id}`);
         components.push(new ActionRowBuilder().addComponents(joinButton));
     }
-    components.push(container);
     return components;
 }
 
