@@ -2782,6 +2782,19 @@ function hasResponsibleTicketAccess(member, config, guild, ticket = null) {
   return memberRoleIds.some((id) => allowedRoleIds.includes(id));
 }
 
+function hasConfiguredResponsibleTicketRole(member, config, guild, ticket = null) {
+  const allowedRoleIds = new Set(getActiveResponsibleRoleIds(config, guild, ticket).map(String));
+  if (!allowedRoleIds.size) return false;
+
+  let memberRoleIds = [];
+  if (member?.roles?.cache) memberRoleIds = [...member.roles.cache.keys()];
+  else if (Array.isArray(member?.roles)) memberRoleIds = member.roles;
+  else if (Array.isArray(member?.roles?.value)) memberRoleIds = member.roles.value;
+  else if (Array.isArray(member?.roles?.ids)) memberRoleIds = member.roles.ids;
+
+  return memberRoleIds.map(String).some((id) => allowedRoleIds.has(id));
+}
+
 function getOnlineResponsibleMentions(guild, roleIds = [], userIds = []) {
   const candidateIds = new Set((userIds || []).map((id) => String(id || '').trim()).filter(Boolean));
   const validRoleIds = new Set((roleIds || []).map((id) => String(id || '').trim()).filter(Boolean));
@@ -2960,18 +2973,16 @@ function canUserWriteInTicket(message, ticket, config) {
   if (!ticket) return true;
   if (ticket.memberId === userId) return true;
   if (Array.isArray(ticket.extraMembers) && ticket.extraMembers.includes(userId)) return true;
-  const hasConfiguredAdminAccess = hasStrictClaimAccess(message.member, config, ticket.reasonKey);
+  const hasConfiguredResponsibleRole = hasConfiguredResponsibleTicketRole(message.member, config, message.guild, ticket);
   if (ticket.transferredTo) {
-    // Once a responsibility transfer is claimed, only its actual claimant
-    // or a configured ticket admin may write; other responsibility roles may not.
+    // Keep the transferred responsibility's configured roles able to write.
     if (ticket.responsibilityClaimedBy) {
-      return hasConfiguredAdminAccess || String(ticket.responsibilityClaimedBy) === String(userId);
+      return hasConfiguredResponsibleRole || String(ticket.responsibilityClaimedBy) === String(userId);
     }
     return hasResponsibleTicketAccess(message.member, config, message.guild, ticket);
   }
-  // Configured ticket admins retain access; other staff access is exclusive
-  // to the claimer after the ticket has been claimed.
-  if (ticket.claimedBy) return hasConfiguredAdminAccess || String(ticket.claimedBy) === String(userId);
+  // Configured responsibility roles retain access after claim, not admin roles.
+  if (ticket.claimedBy) return hasConfiguredResponsibleRole || String(ticket.claimedBy) === String(userId);
   return hasResponsibleTicketAccess(message.member, config, message.guild, ticket);
 }
 
