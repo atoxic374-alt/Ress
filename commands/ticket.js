@@ -2961,9 +2961,16 @@ function canUserWriteInTicket(message, ticket, config) {
   if (ticket.memberId === userId) return true;
   if (Array.isArray(ticket.extraMembers) && ticket.extraMembers.includes(userId)) return true;
   if (ticket.transferredTo) {
+    // Once a responsibility transfer is claimed, only its actual claimant
+    // may write; general/admin responsibility access is not an exemption.
+    if (ticket.responsibilityClaimedBy) {
+      return String(ticket.responsibilityClaimedBy) === String(userId);
+    }
     return hasResponsibleTicketAccess(message.member, config, message.guild, ticket);
   }
-  if (ticket.claimedBy === userId) return true;
+  // A claimed ticket is exclusive to its claimer. Keep broader staff access
+  // only while the ticket has not been claimed.
+  if (ticket.claimedBy) return String(ticket.claimedBy) === String(userId);
   return hasResponsibleTicketAccess(message.member, config, message.guild, ticket);
 }
 
