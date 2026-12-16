@@ -2782,8 +2782,8 @@ function hasResponsibleTicketAccess(member, config, guild, ticket = null) {
   return memberRoleIds.some((id) => allowedRoleIds.includes(id));
 }
 
-function hasConfiguredResponsibleTicketRole(member, config, guild, ticket = null) {
-  const allowedRoleIds = new Set(getActiveResponsibleRoleIds(config, guild, ticket).map(String));
+function hasGeneralResponsibleRoleAccess(member, config, guild) {
+  const allowedRoleIds = new Set(getGeneralResponsibleRoleIds(config, guild).map(String));
   if (!allowedRoleIds.size) return false;
 
   let memberRoleIds = [];
@@ -2973,16 +2973,17 @@ function canUserWriteInTicket(message, ticket, config) {
   if (!ticket) return true;
   if (ticket.memberId === userId) return true;
   if (Array.isArray(ticket.extraMembers) && ticket.extraMembers.includes(userId)) return true;
-  const hasConfiguredResponsibleRole = hasConfiguredResponsibleTicketRole(message.member, config, message.guild, ticket);
+  const hasGeneralResponsibleRole = hasGeneralResponsibleRoleAccess(message.member, config, message.guild);
   if (ticket.transferredTo) {
-    // Keep the transferred responsibility's configured roles able to write.
+    // After Take, the claimant and general ticket-responsible roles may write;
+    // peers who only hold the transferred responsibility role may not.
     if (ticket.responsibilityClaimedBy) {
-      return hasConfiguredResponsibleRole || String(ticket.responsibilityClaimedBy) === String(userId);
+      return hasGeneralResponsibleRole || String(ticket.responsibilityClaimedBy) === String(userId);
     }
     return hasResponsibleTicketAccess(message.member, config, message.guild, ticket);
   }
-  // Configured responsibility roles retain access after claim, not admin roles.
-  if (ticket.claimedBy) return hasConfiguredResponsibleRole || String(ticket.claimedBy) === String(userId);
+  // General ticket-responsible roles retain access after claim, not admin roles.
+  if (ticket.claimedBy) return hasGeneralResponsibleRole || String(ticket.claimedBy) === String(userId);
   return hasResponsibleTicketAccess(message.member, config, message.guild, ticket);
 }
 
