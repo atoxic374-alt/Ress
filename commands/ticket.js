@@ -3232,14 +3232,14 @@ async function createTicketChannel({
       });
     }
     for (const roleId of allStaffRoles) {
-      const shouldSee = configuredStaffRoles.includes(roleId);
+      const shouldSee = configuredStaffRoles.includes(roleId) || adminRoles.includes(roleId);
       permissionOverwrites.push(shouldSee
         ? { id: roleId, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] }
         : { id: roleId, deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] });
     }
   } else {
-    const shouldExposeAdminRolesUntilClaim = includeClaimButton && !config.claimFromDedicatedChannel;
-    const bootstrapStaffRoles = shouldExposeAdminRolesUntilClaim
+    const shouldExposeAdminRoles = Boolean(claimedByOnCreate || (includeClaimButton && !config.claimFromDedicatedChannel));
+    const bootstrapStaffRoles = shouldExposeAdminRoles
       ? [...new Set([...configuredStaffRoles, ...adminRoles])]
       : [...new Set([...configuredStaffRoles])];
     permissionOverwrites.push({
@@ -3349,7 +3349,7 @@ async function applyHideOnClaim(channel, guild, config, claimerId, memberId, ext
   const configuredStaffRoles = [...new Set([...(config.responsibleRoleIds || [])])]
     .map((id) => String(id || '').trim())
     .filter((id) => /^\d{16,20}$/.test(id) && guild.roles.cache.has(id));
-  const visibleStaffRoles = [...configuredStaffRoles];
+  const visibleStaffRoles = [...new Set([...configuredStaffRoles, ...adminRoles])];
   const allStaffRoles = [...new Set([...adminRoles, ...configuredStaffRoles])];
 
   const tasks = [
@@ -3603,19 +3603,17 @@ async function handleClaimInTicket(interaction, guildId, panelId, channelId) {
   }).catch((error) => logSilentError('suppressed', error));
 
   const postClaimTasks = [];
-  if (config.hideOnClaim || !config.claimFromDedicatedChannel) {
-    postClaimTasks.push(
-      applyHideOnClaim(
-        interaction.channel,
-        interaction.guild,
-        config,
-        interaction.user.id,
-        ticket.memberId,
-        ticket.extraMembers || [],
-        ticket.reasonKey
-      )
-    );
-  }
+  postClaimTasks.push(
+    applyHideOnClaim(
+      interaction.channel,
+      interaction.guild,
+      config,
+      interaction.user.id,
+      ticket.memberId,
+      ticket.extraMembers || [],
+      ticket.reasonKey
+    )
+  );
   postClaimTasks.push(
     syncTicketLogMessage({
       guild: interaction.guild,
