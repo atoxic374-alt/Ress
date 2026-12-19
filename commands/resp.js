@@ -2073,15 +2073,43 @@ module.exports = {
             const entries = Object.entries(restrictions);
             if (!entries.length) return '**لا توجد تقييدات حالياً.**';
 
-            return entries
-                .slice(0, 15)
-                .map(([respName, roleIds]) => {
-                    const rolesText = Array.isArray(roleIds) && roleIds.length
-                        ? roleIds.map((id) => `<@&${id}>`).join(' ')
-                        : '**غير محدد**';
-                    return `• **${respName}** → ${rolesText}`;
-                })
-                .join('\n');
+            const maxPreviewLength = 1300;
+            const previewLines = [];
+            let usedLength = 0;
+            let omittedCount = 0;
+
+            for (let index = 0; index < entries.length; index += 1) {
+                if (previewLines.length >= 15) {
+                    omittedCount = entries.length - index;
+                    break;
+                }
+
+                const [respName, roleIds] = entries[index];
+                const safeName = String(respName || 'مسؤولية غير مسماة').slice(0, 80);
+                const validRoleIds = Array.isArray(roleIds)
+                    ? roleIds.filter((id) => /^\d{17,20}$/.test(String(id || '')))
+                    : [];
+                const shownRoleIds = validRoleIds.slice(0, 10);
+                const rolesText = shownRoleIds.length
+                    ? `${shownRoleIds.map((id) => `<@&${id}>`).join(' ')}${validRoleIds.length > shownRoleIds.length ? ` … (+${validRoleIds.length - shownRoleIds.length})` : ''}`
+                    : '**غير محدد**';
+                const line = `• **${safeName}** → ${rolesText}`;
+                const separatorLength = previewLines.length ? 1 : 0;
+
+                // Reserve room for the summary line so the full Discord message stays well below 2,000 characters.
+                if (usedLength + separatorLength + line.length > maxPreviewLength - 60) {
+                    omittedCount = entries.length - index;
+                    break;
+                }
+
+                previewLines.push(line);
+                usedLength += separatorLength + line.length;
+            }
+
+            if (omittedCount > 0) {
+                previewLines.push(`… يوجد ${omittedCount} تقييد إضافي غير معروض.`);
+            }
+            return previewLines.join('\n');
         };
 
         const requireNonEmptyResponsibilities = async (interactionLike) => {
