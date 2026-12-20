@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { getAvailableQuickRoles, getQuickPromotionTypes, resolveQuickPromotion } = require('./utils/quickPromotionResolver');
+const { getAvailableQuickRoles, getQuickPromotionTypes, resolveQuickPromotion, isQuickDemotionBlocked } = require('./utils/quickPromotionResolver');
 const { getPromotionRoleType } = require('./utils/promotionRoleTypes');
 
 const roles = {
@@ -9,7 +9,8 @@ const roles = {
     a: { id: 'a-id', name: 'A', position: 4 },
     v2: { id: 'v2-id', name: 'V2 Moderator', position: 5 },
     v1: { id: 'v1-id', name: 'V1 Moderator', position: 6 },
-    threeChars: { id: 'three-id', name: 'ABC', position: 7 }
+    threeChars: { id: 'three-id', name: 'ABC', position: 7 },
+    administrator: { id: 'administrator-id', name: 'Administrator', position: 8 }
 };
 const adminRoleIds = Object.values(roles).map((role) => role.id);
 const rankRoles = [roles.c, roles.b, roles.a];
@@ -21,6 +22,12 @@ assert.equal(getPromotionRoleType('ABCD'), 'phenomena');
 assert.equal(getPromotionRoleType('أب'), 'letter');
 assert.equal(getPromotionRoleType('أبو'), null);
 assert.equal(getPromotionRoleType('أبجد'), 'phenomena');
+assert.equal(getPromotionRoleType('Administrator'), null);
+assert.equal(getPromotionRoleType({ name: ' administrator ' }), null);
+assert.equal(isQuickDemotionBlocked([roles.administrator], 'down'), true);
+assert.equal(isQuickDemotionBlocked([roles.administrator, roles.a, roles.v1], 'down'), true);
+assert.equal(isQuickDemotionBlocked([roles.administrator], 'up'), false);
+assert.equal(isQuickDemotionBlocked([roles.a], 'down'), false);
 assert.equal(getPromotionRoleType(''), null);
 assert.deepEqual(getAvailableQuickRoles(Object.values(roles), 'visual').map(role => role.id), [roles.admin.id, roles.v2.id, roles.v1.id]);
 assert.deepEqual(getAvailableQuickRoles(Object.values(roles), 'rank').map(role => role.id), [roles.c.id, roles.b.id, roles.a.id]);
@@ -38,6 +45,10 @@ assert.deepEqual(getQuickPromotionTypes([roles.admin], adminRoleIds, 'both'), {
     missingTypes: ['rank']
 });
 assert.deepEqual(getQuickPromotionTypes([roles.threeChars], adminRoleIds, 'both'), {
+    types: [],
+    missingTypes: ['rank', 'visual']
+});
+assert.deepEqual(getQuickPromotionTypes([roles.administrator], adminRoleIds, 'both'), {
     types: [],
     missingTypes: ['rank', 'visual']
 });
@@ -87,5 +98,25 @@ assert.deepEqual(threeCharToRank.rolesToRemove, []);
 
 const outOfRange = resolve([roles.a], 'rank');
 assert.equal(outOfRange.error, 'out-of-range');
+
+// تنزيل الحرف والظاهرية يتحرك خطوة للأسفل في الفئة نفسها فقط.
+const rankDown = resolve([roles.a, roles.v1], 'rank', 'down');
+assert.equal(rankDown.newRole.id, roles.b.id);
+assert.deepEqual(rankDown.rolesToRemove, [roles.a.id]);
+
+const visualDown = resolve([roles.v1, roles.a], 'visual', 'down');
+assert.equal(visualDown.newRole.id, roles.v2.id);
+assert.deepEqual(visualDown.rolesToRemove, [roles.v1.id]);
+
+// اختيار النوعين يعالج كل مسار مستقلًا، ولا يغيّر مسار النوع الآخر.
+const bothDownTypes = getQuickPromotionTypes([roles.a, roles.v1], adminRoleIds, 'both');
+assert.deepEqual(bothDownTypes.types, ['rank', 'visual']);
+assert.equal(resolve([roles.a, roles.v1], 'rank', 'down').newRole.id, roles.b.id);
+assert.equal(resolve([roles.a, roles.v1], 'visual', 'down').newRole.id, roles.v2.id);
+
+const rankDownTwoLevels = resolve([roles.a, roles.v1], 'rank', 'down', 2);
+assert.equal(rankDownTwoLevels.newRole.id, roles.c.id);
+assert.equal(resolve([roles.c], 'rank', 'down').error, 'out-of-range');
+assert.equal(resolve([roles.admin], 'rank', 'down').error, 'no-current-role');
 
 console.log('All quick promotion resolver tests passed.');

@@ -8,7 +8,7 @@ const {
 } = require('discord.js');
 const colorManager = require('../utils/colorManager');
 const promoteManager = require('../utils/promoteManager');
-const { getAvailableQuickRoles, getQuickPromotionTypes, resolveQuickPromotion } = require('../utils/quickPromotionResolver');
+const { getAvailableQuickRoles, getQuickPromotionTypes, resolveQuickPromotion, isQuickDemotionBlocked } = require('../utils/quickPromotionResolver');
 const { getRealUserStats } = require('../utils/userStatsCollector');
 const { quickPromotionLogPayload } = require('../utils/promoteLogContainer');
 const fs = require('fs');
@@ -222,6 +222,9 @@ module.exports = {
                         // العضو المستهدف موجود أصلًا من المنشن؛ استخدم الكاش ولا تجلب أعضاء السيرفر.
                         const member = target;
                         const initialRoles = [...member.roles.cache.values()];
+                        if (isQuickDemotionBlocked(initialRoles, selectedAction)) {
+                            return [`❌ **${target.displayName}**: لا يمكن تنزيل عضو يحمل رتبة **Administrator**.`];
+                        }
                         const typePlan = getQuickPromotionTypes(initialRoles, adminRolesListIds, selectedType);
 
                         if (typePlan.types.length === 0) {

@@ -1,4 +1,8 @@
-const { getPromotionRoleType } = require('./promotionRoleTypes');
+const { getPromotionRoleType, isAdministratorRole } = require('./promotionRoleTypes');
+
+function isQuickDemotionBlocked(memberRoles, selectedAction) {
+    return selectedAction === 'down' && memberRoles.some(isAdministratorRole);
+}
 
 function matchesPromotionType(role, selectedType) {
     const roleType = selectedType === 'rank'
@@ -49,11 +53,14 @@ function resolveQuickPromotion({
     const currentIndex = currentRole
         ? availableRoles.findIndex((role) => role.id === currentRole.id)
         : -1;
+    const direction = selectedAction === 'down' ? -1 : 1;
     const targetIndex = !currentRole
         ? levels - 1
         : currentIndex === -1
-            ? availableRoles.findIndex((role) => role.position > currentRole.position) + (levels - 1)
-            : currentIndex + levels;
+            ? (direction > 0
+                ? availableRoles.findIndex((role) => role.position > currentRole.position) + (levels - 1)
+                : availableRoles.findIndex((role) => role.position >= currentRole.position) - levels)
+            : currentIndex + (direction * levels);
 
     if (targetIndex < 0 || targetIndex >= availableRoles.length) {
         return { error: 'out-of-range', currentRole };
@@ -72,4 +79,4 @@ function resolveQuickPromotion({
     };
 }
 
-module.exports = { getAvailableQuickRoles, getQuickPromotionTypes, resolveQuickPromotion };
+module.exports = { getAvailableQuickRoles, getQuickPromotionTypes, resolveQuickPromotion, isQuickDemotionBlocked };

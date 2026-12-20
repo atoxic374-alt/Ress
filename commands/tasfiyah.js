@@ -1,5 +1,5 @@
-const { getBotConfigPath } = require('../utils/storagePaths');
-const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, AuditLogEvent, PermissionFlagsBits } = require('discord.js');
+const { getBotConfigPath, getDataDir } = require('../utils/storagePaths');
+const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, RoleSelectMenuBuilder, AuditLogEvent, PermissionFlagsBits } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
 const colorManager = require('../utils/colorManager.js');
@@ -12,11 +12,13 @@ const respCommand = require('./resp.js');
 
 const name = 'تصفيه';
 
-const interactiveRolesPath = path.join(__dirname, '..', 'data', 'interactiveRoles.json');
-const adminApplicationsPath = path.join(__dirname, '..', 'data', 'adminApplications.json');
-const responsibilitiesPath = path.join(__dirname, '..', 'data', 'responsibilities.json');
-const roleGrantHistoryPath = path.join(__dirname, '..', 'data', 'roleGrantHistory.json');
-const undoOperationsPath = path.join(__dirname, '..', 'data', 'tasfiyahUndo.json');
+const dataDir = typeof getDataDir === 'function' ? getDataDir() : path.join(__dirname, '..', 'data');
+const interactiveRolesPath = path.join(dataDir, 'interactiveRoles.json');
+const adminApplicationsPath = path.join(dataDir, 'adminApplications.json');
+const responsibilitiesPath = path.join(dataDir, 'responsibilities.json');
+const roleGrantHistoryPath = path.join(dataDir, 'roleGrantHistory.json');
+const undoOperationsPath = path.join(dataDir, 'tasfiyahUndo.json');
+const tasfiyahConfigPath = path.join(dataDir, 'tasfiyahConfig.json');
 let cachedAdminApplications = null;
 let cachedAdminApplicationsMtime = null;
 let cachedResponsibilities = null;
@@ -24,6 +26,61 @@ let cachedResponsibilitiesMtime = null;
 const activeTasfiyahGuilds = new Map();
 const auditGrantCacheStore = new Map();
 const activeUndoOperations = new Map();
+
+// Rate-limit / cooldown settings for single-user & multi-user spam protection
+const USER_COOLDOWN_MS = 10 * 1000;
+const GUILD_COOLDOWN_MS = 5 * 1000;
+const GUILD_RUN_COOLDOWN_MS = 30 * 1000;
+const COOLDOWN_NOTICE_MS = 5 * 1000;
+const userCommandCooldowns = new Map();
+const guildCommandCooldowns = new Map();
+const guildRunCooldowns = new Map();
+const cooldownNoticeTimestamps = new Map();
+
+function pruneExpiredCooldowns(map, now) {
+    if (map.size < 200) return;
+    for (const [key, expiresAt] of map.entries()) {
+        if (expiresAt <= now) map.delete(key);
+    }
+}
+
+function checkTasfiyahCooldown(guildId, userId, isRunMode = false) {
+    const now = Date.now();
+    pruneExpiredCooldowns(userCommandCooldowns, now);
+    pruneExpiredCooldowns(guildCommandCooldowns, now);
+    pruneExpiredCooldowns(guildRunCooldowns, now);
+    pruneExpiredCooldowns(cooldownNoticeTimestamps, now);
+
+    const userKey = `${guildId}:${userId}`;
+    const userRemaining = (userCommandCooldowns.get(userKey) || 0) - now;
+    if (userRemaining > 0) {
+        return { blocked: true, reason: 'user', remainingSec: Math.max(1, Math.ceil(userRemaining / 1000)) };
+    }
+
+    const guildRemaining = (guildCommandCooldowns.get(guildId) || 0) - now;
+    if (guildRemaining > 0) {
+        return { blocked: true, reason: 'guild', remainingSec: Math.max(1, Math.ceil(guildRemaining / 1000)) };
+    }
+
+    if (isRunMode) {
+        const runRemaining = (guildRunCooldowns.get(guildId) || 0) - now;
+        if (runRemaining > 0) {
+            return { blocked: true, reason: 'run', remainingSec: Math.max(1, Math.ceil(runRemaining / 1000)) };
+        }
+    }
+
+    userCommandCooldowns.set(userKey, now + USER_COOLDOWN_MS);
+    guildCommandCooldowns.set(guildId, now + GUILD_COOLDOWN_MS);
+    return { blocked: false };
+}
+
+function shouldSendCooldownNotice(guildId, userId) {
+    const now = Date.now();
+    const key = `${guildId}:${userId}`;
+    if ((cooldownNoticeTimestamps.get(key) || 0) > now) return false;
+    cooldownNoticeTimestamps.set(key, now + COOLDOWN_NOTICE_MS);
+    return true;
+}
 
 function readUndoOperations() {
     try {
@@ -92,8 +149,8 @@ function registerUndoOperation(guildId, operation) {
         clearTimeout(cleanup);
         if (activeUndoOperations.get(guildId) === record) activeUndoOperations.delete(guildId);
     };
-    updatePersistedUndo(guildId, {
-        operationId: record.token,
+        updatePersistedUndo(guildId, {
+        operationId: record.operationId || record.token,
         executorId: record.executorId,
         messageId: record.message?.id,
         logChannelId: record.logChannelId || null,
@@ -140,6 +197,33 @@ function writeJsonAtomically(filePath, data) {
     }
 }
 
+function loadTasfiyahConfig() {
+    try {
+        if (fs.existsSync(tasfiyahConfigPath)) {
+            const data = JSON.parse(fs.readFileSync(tasfiyahConfigPath, 'utf8'));
+            return {
+                interactiveApprovers: Array.isArray(data.interactiveApprovers) ? data.interactiveApprovers.map(String) : [],
+                adminApprovers: Array.isArray(data.adminApprovers) ? data.adminApprovers.map(String) : [],
+                protectedRoleIds: Array.isArray(data.protectedRoleIds) ? data.protectedRoleIds.map(String) : [],
+                sendDm: data.sendDm !== false
+            };
+        }
+    } catch (error) {
+        console.error('Tasfiyah config read error:', error);
+    }
+    return { interactiveApprovers: [], adminApprovers: [], protectedRoleIds: [], sendDm: true };
+}
+
+function saveTasfiyahConfig(config) {
+    writeJsonAtomically(tasfiyahConfigPath, {
+        interactiveApprovers: [...new Set(config.interactiveApprovers || [])],
+        adminApprovers: [...new Set(config.adminApprovers || [])],
+        protectedRoleIds: [...new Set(config.protectedRoleIds || [])],
+        sendDm: config.sendDm !== false,
+        updatedAt: new Date().toISOString()
+    });
+}
+
 async function undoRemovedRoles(guild, removedRoleEntries = [], removedMembers = {}, client = null) {
     const botMember = guild.members.me || await guild.members.fetchMe().catch(() => null);
     const botHighestPosition = botMember?.roles?.highest?.position;
@@ -147,18 +231,20 @@ async function undoRemovedRoles(guild, removedRoleEntries = [], removedMembers =
         return { success: 0, failed: [{ memberId: null, reason: 'تعذر التحقق من رتبة البوت.' }] };
     }
 
+    const protectedRoleIds = new Set(loadTasfiyahConfig().protectedRoleIds);
     let success = 0;
     const failed = [];
     const concurrency = removedRoleEntries.length <= 10 ? 2 : removedRoleEntries.length <= 50 ? 4 : 6;
 
     await mapWithConcurrency(removedRoleEntries, concurrency, async (entry) => {
-        const member = await guild.members.fetch(entry.memberId).catch(() => null);
+        const member = guild.members.cache.get(entry.memberId) || await guild.members.fetch(entry.memberId).catch(() => null);
         if (!member) {
             failed.push({ memberId: entry.memberId, reason: 'تعذر جلب العضو.' });
             return;
         }
 
         const restorableRoles = entry.roleIds
+            .filter((roleId) => !protectedRoleIds.has(String(roleId)))
             .map((roleId) => guild.roles.cache.get(roleId))
             .filter((role) => role && !role.managed && role.position < botHighestPosition && !member.roles.cache.has(role.id));
 
@@ -175,7 +261,7 @@ async function undoRemovedRoles(guild, removedRoleEntries = [], removedMembers =
         }
     });
 
-    const responsibilityResult = restoreMembersToResponsibilities(removedMembers);
+    const responsibilityResult = await restoreMembersToResponsibilities(removedMembers, client);
     if (responsibilityResult.restored > 0 && typeof respCommand.updateEmbedMessage === 'function' && client) {
         await respCommand.updateEmbedMessage(client, guild.id).catch(() => {});
     }
@@ -207,13 +293,16 @@ function acquireTasfiyahLock(guildId) {
     heartbeat.unref?.();
     activeTasfiyahGuilds.set(guildId, { token, renew });
     renew();
-    const release = () => {
+    const release = (options = {}) => {
         if (released) return;
         released = true;
         clearTimeout(expiryTimer);
         clearInterval(heartbeat);
         if (activeTasfiyahGuilds.get(guildId)?.token === token) {
             activeTasfiyahGuilds.delete(guildId);
+        }
+        if (!options?.skipCooldown) {
+            guildRunCooldowns.set(guildId, Date.now() + GUILD_RUN_COOLDOWN_MS);
         }
     };
     release.touch = renew;
@@ -285,7 +374,9 @@ function getBotOwners() {
 function hasPermission(member, settings) {
     const isGuildOwner = member.guild.ownerId === member.id;
     const BOT_OWNERS = getBotOwners();
-    const approverRoles = Array.isArray(settings?.settings?.approvers) ? settings.settings.approvers : [];
+    const config = loadTasfiyahConfig();
+    const legacyRoles = Array.isArray(settings?.settings?.approvers) ? settings.settings.approvers : [];
+    const approverRoles = config.interactiveApprovers.length > 0 ? config.interactiveApprovers : legacyRoles;
     const hasApproverRole = approverRoles.length > 0
         ? member.roles.cache.some((role) => approverRoles.includes(role.id))
         : false;
@@ -326,7 +417,9 @@ function canUseAdminFilter(member, settings) {
     }
 
     if (approvers.type === 'roles') {
-        return member.roles.cache.some(role => approvers.list.includes(role.id));
+        const config = loadTasfiyahConfig();
+        const configuredRoles = config.adminApprovers.length > 0 ? config.adminApprovers : approvers.list;
+        return member.roles.cache.some(role => configuredRoles.includes(role.id));
     }
 
     if (approvers.type === 'responsibility') {
@@ -353,12 +446,34 @@ function canUseAdminFilter(member, settings) {
     return false;
 }
 
+function isLetterRole(role) {
+    const name = String(role?.name || '').trim();
+    if (!name || !/^[\p{L}.]+$/u.test(name)) return false;
+    const lettersOnly = name.replace(/\./g, '');
+    return /^\p{L}{1,3}$/u.test(lettersOnly);
+}
+
+function isOwnerOrBotOwner(member) {
+    return Boolean(member && (member.guild?.ownerId === member.id || getBotOwners().includes(String(member.id))));
+}
+
+function getApproverRoleIds(settings) {
+    const approvers = settings?.settings?.approvers;
+    if (Array.isArray(approvers)) return approvers.map(String);
+    if (approvers?.type === 'roles' && Array.isArray(approvers.list)) return approvers.list.map(String);
+    return [];
+}
+
 function chunkArray(items, size) {
     const chunks = [];
     for (let i = 0; i < items.length; i += size) {
         chunks.push(items.slice(i, i + size));
     }
     return chunks;
+}
+
+function isAdministratorRole(role) {
+    return Boolean(role?.permissions?.has?.(PermissionFlagsBits.Administrator));
 }
 
 async function getRemovableRoleIds(guild, roleIds = []) {
@@ -372,7 +487,7 @@ async function getRemovableRoleIds(guild, roleIds = []) {
 
     return uniqueRoleIds.filter((roleId) => {
         const role = guild.roles.cache.get(roleId);
-        return Boolean(role && !role.managed && role.position < botHighestPosition);
+        return Boolean(role && !role.managed && !isAdministratorRole(role) && role.position < botHighestPosition);
     });
 }
 
@@ -442,7 +557,7 @@ async function getMemberRoleAgeText(guild, memberId, roleIds = [], auditGrantCac
         }
 
         // نعرض الأقدم دائمًا حتى لا يتجدد العمر عند سحب/إعادة إعطاء الرول لاحقًا
-        return formatShortDuration(Math.min(...allReliableAges));
+        return formatShortDuration(Math.max(...allReliableAges));
     } catch (error) {
         console.error('Error while reading role grant history:', error);
         return 'N/A';
@@ -462,7 +577,7 @@ async function buildAuditGrantCache(guild, roleIds = [], memberIds = [], maxPage
         const roleSet = new Set(safeRoleIds);
         const memberSet = new Set(safeMemberIds);
         const pendingMembers = new Set(safeMemberIds);
-        const cacheKey = `${guild.id}:${safeRoleIds.sort().join(',')}:${safeMemberIds.sort().join(',')}`;
+        const cacheKey = `${guild.id}:${[...safeRoleIds].sort().join(',')}:${[...safeMemberIds].sort().join(',')}`;
         const cached = auditGrantCacheStore.get(cacheKey);
         if (cached && cached.expiresAt > Date.now()) return cached.value;
 
@@ -489,22 +604,22 @@ async function buildAuditGrantCache(guild, roleIds = [], memberIds = [], maxPage
 
             if (!logs || !logs.entries || logs.entries.size === 0) break;
 
-            await mapWithConcurrency(Array.from(logs.entries.values()), 10, async (entry) => {
+            for (const entry of logs.entries.values()) {
                 const targetId = entry?.target?.id;
-                if (!targetId || !memberSet.has(targetId)) return;
+                if (!targetId || !memberSet.has(targetId)) continue;
 
                 const addedChange = (entry.changes || []).find((change) => change?.key === '$add' && Array.isArray(change.new));
-                if (!addedChange) return;
+                if (!addedChange) continue;
 
                 const addedRoles = addedChange.new
                     .map((item) => item?.id)
                     .filter((id) => id && roleSet.has(id));
 
-                if (addedRoles.length === 0) return;
+                if (addedRoles.length === 0) continue;
 
                 if (!cache[targetId]) cache[targetId] = {};
                 const createdAt = Number(entry.createdTimestamp);
-                if (!Number.isFinite(createdAt) || createdAt <= 0 || createdAt > Date.now()) return;
+                if (!Number.isFinite(createdAt) || createdAt <= 0 || createdAt > Date.now()) continue;
 
                 for (const roleId of addedRoles) {
                     if (!cache[targetId][roleId] || createdAt < cache[targetId][roleId]) {
@@ -516,7 +631,7 @@ async function buildAuditGrantCache(guild, roleIds = [], memberIds = [], maxPage
                 if (foundRolesCount >= roleSet.size) {
                     pendingMembers.delete(targetId);
                 }
-            });
+            }
 
             before = logs.entries.last()?.id;
             if (!before) break;
@@ -580,31 +695,53 @@ async function mapWithConcurrency(items, limit, mapper) {
     return results;
 }
 
-async function collectMembersForRoles(guild, roleIds = []) {
-    const roles = [...new Set(roleIds)]
-        .map((roleId) => guild.roles.cache.get(roleId))
-        .filter(Boolean);
-    if (roles.length === 0) return new Map();
+async function collectMembersForRoles(guild, roleIds = [], options = {}) {
+    const selectedRoleIds = new Set(roleIds.map(String));
+    if (selectedRoleIds.size === 0) return new Map();
 
-    // role.members قد يكون ناقصًا؛ جلب الأعضاء مرة واحدة يجعل النتيجة موثوقة.
-    const allMembers = await guild.members.fetch();
-    const memberEntries = Array.from(allMembers.values());
     const membersMap = new Map();
-    const workerCount = memberEntries.length <= 500
-        ? 2
-        : memberEntries.length <= 2000
-            ? 4
-            : 8;
-    const chunkSize = Math.max(100, Math.ceil(memberEntries.length / workerCount));
-    const chunks = chunkArray(memberEntries, chunkSize);
+    const refreshMembers = Boolean(options.refreshMembers);
+    const roleGrantHistory = options.roleGrantHistory || {};
 
-    await mapWithConcurrency(chunks, workerCount, async (chunk) => {
-        for (const member of chunk) {
-            if (member.user.bot) continue;
-            const hasTargetRole = roles.some((role) => member.roles.cache.has(role.id));
-            if (hasTargetRole) membersMap.set(member.id, member);
+    if (refreshMembers) {
+        // جلب كامل صريح فقط عند طلب `تصفيه refresh`.
+        const allMembers = await guild.members.fetch();
+        for (const member of allMembers.values()) {
+            if (member.user?.bot) continue;
+            const hasSelectedRole = member.roles.cache.some((role) => selectedRoleIds.has(String(role.id)));
+            if (hasSelectedRole) membersMap.set(member.id, member);
         }
-    });
+        return membersMap;
+    }
+
+    // الوضع الافتراضي: استخدام الكاش + جلب انتقائي (Targeted Fetch) للآيديات المسجّلة فقط.
+    for (const member of guild.members.cache.values()) {
+        if (member.user?.bot) continue;
+        const hasSelectedRole = member.roles.cache.some((role) => selectedRoleIds.has(String(role.id)));
+        if (hasSelectedRole) membersMap.set(member.id, member);
+    }
+
+    const guildHistory = roleGrantHistory?.[guild.id] || {};
+    const missingCandidateIds = [];
+    for (const [userId, rolesObj] of Object.entries(guildHistory)) {
+        if (membersMap.has(userId) || guild.members.cache.has(userId)) continue;
+        if (!rolesObj || typeof rolesObj !== 'object') continue;
+        const hasRecordedSelectedRole = Object.keys(rolesObj).some((rId) => selectedRoleIds.has(String(rId)));
+        if (hasRecordedSelectedRole) missingCandidateIds.push(userId);
+    }
+
+    for (const chunk of chunkArray(missingCandidateIds, 100)) {
+        try {
+            const fetched = await guild.members.fetch({ user: chunk });
+            for (const member of fetched.values()) {
+                if (member.user?.bot) continue;
+                const hasSelectedRole = member.roles.cache.some((role) => selectedRoleIds.has(String(role.id)));
+                if (hasSelectedRole) membersMap.set(member.id, member);
+            }
+        } catch (error) {
+            console.warn('Tasfiyah targeted member fetch batch failed:', error?.code || error?.message);
+        }
+    }
 
     return membersMap;
 }
@@ -640,6 +777,60 @@ function getSmartLowestMemberIds(stats = []) {
             .slice(0, targetCount)
             .map((item) => item.id)
     );
+}
+
+const SMART_MODE_LABELS = {
+    smart: 'Smart selection chooses the lowest 20% and protects members with strong voice or chat activity.',
+    messages: 'الأقل رسائل: يحدد أقل 20% من الأعضاء في عدد الرسائل.',
+    voice: 'الأقل صوت: يحدد أقل 20% من الأعضاء في وقت الصوت.',
+    zero: 'صفر نشاط: يحدد الأعضاء اللي عندهم 0 صوت و 0 رسائل.',
+    zero_messages: 'صفر رسائل: يحدد الأعضاء اللي عندهم 0 رسائل.',
+    zero_voice: 'صفر صوت: يحدد الأعضاء اللي عندهم 0 صوت.'
+};
+
+function getLowestMemberIdsByMode(stats = [], mode = 'smart') {
+    if (!Array.isArray(stats) || stats.length === 0) return new Set();
+    if (mode === 'smart') return getSmartLowestMemberIds(stats);
+
+    const targetCount = Math.max(1, Math.ceil(stats.length * 0.2));
+    if (mode === 'messages') {
+        return new Set(
+            [...stats]
+                .sort((a, b) => (Math.max(0, Number(a.messages) || 0) - Math.max(0, Number(b.messages) || 0)))
+                .slice(0, targetCount)
+                .map((stat) => stat.member.id)
+        );
+    }
+    if (mode === 'voice') {
+        return new Set(
+            [...stats]
+                .sort((a, b) => (Math.max(0, Number(a.voiceTime) || 0) - Math.max(0, Number(b.voiceTime) || 0)))
+                .slice(0, targetCount)
+                .map((stat) => stat.member.id)
+        );
+    }
+    if (mode === 'zero') {
+        return new Set(
+            stats
+                .filter((stat) => (Number(stat.voiceTime) || 0) <= 0 && (Number(stat.messages) || 0) <= 0)
+                .map((stat) => stat.member.id)
+        );
+    }
+    if (mode === 'zero_messages') {
+        return new Set(
+            stats
+                .filter((stat) => (Number(stat.messages) || 0) <= 0)
+                .map((stat) => stat.member.id)
+        );
+    }
+    if (mode === 'zero_voice') {
+        return new Set(
+            stats
+                .filter((stat) => (Number(stat.voiceTime) || 0) <= 0)
+                .map((stat) => stat.member.id)
+        );
+    }
+    return getSmartLowestMemberIds(stats);
 }
 
 function formatEta(milliseconds) {
@@ -746,6 +937,54 @@ function formatRoleMentions(roleIds, guild) {
     }).join('، ');
 }
 
+function field(label, value, inline = true) {
+    return { name: `**${label}**`, value: String(value ?? 'N/A'), inline };
+}
+
+function getApproverRoleMentions(approvers) {
+    const roleIds = Array.isArray(approvers)
+        ? approvers
+        : approvers?.type === 'roles' && Array.isArray(approvers.list)
+            ? approvers.list
+            : [];
+    return roleIds.length > 0 ? roleIds.map((roleId) => `<@&${roleId}>`).join('، ') : '**None**';
+}
+
+function buildTasfiyahStatusEmbed(message) {
+    const interactiveSettings = loadSettings();
+    const adminSettings = loadAdminApplicationSettings();
+    const config = loadTasfiyahConfig();
+    const interactiveRoles = Array.isArray(interactiveSettings?.settings?.interactiveRoles)
+        ? interactiveSettings.settings.interactiveRoles
+        : [];
+    const adminRoleLines = promoteManager.getAdminRoles()
+        .map((roleId) => message.guild.roles.cache.get(roleId))
+        .filter((role) => isLetterRole(role) && !isAdministratorRole(role))
+        .map((role) => `${role.name} (${role.members.size} members)`);
+    const adminRoleChunks = adminRoleLines.length > 0 ? chunkLines(adminRoleLines, 950) : ['**None**'];
+
+    const embed = colorManager.createEmbed()
+        .setTitle('Tasfiyah Status')
+        .setDescription('هذه الإعدادات الحالية لأمر التصفية في هذا السيرفر.')
+        .addFields(
+            field('Interactive Permission', getApproverRoleMentions(config.interactiveApprovers.length > 0 ? config.interactiveApprovers : interactiveSettings?.settings?.approvers), false),
+            field('Administrative Permission', getApproverRoleMentions(config.adminApprovers.length > 0 ? config.adminApprovers : adminSettings?.settings?.approvers), false),
+            field('Interactive Roles', interactiveRoles.length > 0 ? formatRoleMentions(interactiveRoles, message.guild) : '**None**', false)
+        );
+    adminRoleChunks.forEach((chunk, index) => {
+        embed.addFields(
+            field(adminRoleChunks.length > 1 ? `Letter Admin Roles (${index + 1}/${adminRoleChunks.length})` : 'Letter Admin Roles', chunk, false)
+        );
+    });
+    return embed
+        .addFields(
+            field('Protected Roles', config.protectedRoleIds.length > 0 ? formatRoleMentions(config.protectedRoleIds, message.guild) : '**None**', false),
+            field('Send DM', config.sendDm ? '**Enabled**' : '**Disabled**', true),
+            field('Usage', '`تصفيه` للتفاعلي أو `تصفيه admin` للإداري، `تصفيه refresh` للجلب الكامل، `تصفيه dm on/off`.', false)
+        )
+        .setTimestamp();
+}
+
 function buildRoleFields(roleIds, guild, fieldName = 'Roles') {
     const roleMentions = formatRoleMentions(roleIds, guild);
     const chunks = chunkLines(roleMentions === 'لا يوجد' ? [] : roleMentions.split('، '), 950);
@@ -756,20 +995,21 @@ function buildRoleFields(roleIds, guild, fieldName = 'Roles') {
     }));
 }
 
-function removeMembersFromResponsibilities(memberIds = []) {
+async function removeMembersFromResponsibilities(memberIds = [], client = null) {
     if (!Array.isArray(memberIds) || memberIds.length === 0) {
-        return { changed: false, removedEntries: [] };
+        return { changed: false, removedEntries: [], removedMembers: {} };
     }
 
     try {
         if (!fs.existsSync(responsibilitiesPath)) {
-            return { changed: false, removedEntries: [] };
+            return { changed: false, removedEntries: [], removedMembers: {} };
         }
 
         const responsibilitiesData = JSON.parse(fs.readFileSync(responsibilitiesPath, 'utf8'));
         const targetIds = new Set(memberIds);
         const removedEntries = [];
         const removedMembers = {};
+        const affectedRespNames = new Set();
         let changed = false;
 
         for (const [respName, respData] of Object.entries(responsibilitiesData)) {
@@ -783,6 +1023,7 @@ function removeMembersFromResponsibilities(memberIds = []) {
 
             if (respData.responsibles.length !== beforeCount) {
                 changed = true;
+                affectedRespNames.add(respName);
                 for (const memberId of removedIds) {
                     if (!removedMembers[memberId]) removedMembers[memberId] = [];
                     removedMembers[memberId].push(respName);
@@ -797,16 +1038,25 @@ function removeMembersFromResponsibilities(memberIds = []) {
         if (changed) {
             writeJsonAtomically(responsibilitiesPath, responsibilitiesData);
             global.responsibilities = responsibilitiesData;
+            const dbManager = getDatabase();
+            if (dbManager?.isInitialized && typeof dbManager.updateResponsibility === 'function') {
+                for (const respName of affectedRespNames) {
+                    await dbManager.updateResponsibility(respName, responsibilitiesData[respName]).catch((err) => {
+                        console.warn(`Tasfiyah SQLite responsibility sync failed (${respName}):`, err?.message || err);
+                    });
+                }
+            }
+            if (client?.emit) client.emit('responsibilityUpdate');
         }
 
         return { changed, removedEntries, removedMembers };
     } catch (error) {
         console.error('Error while removing members from responsibilities:', error);
-        return { changed: false, removedEntries: [] };
+        return { changed: false, removedEntries: [], removedMembers: {} };
     }
 }
 
-function restoreMembersToResponsibilities(removedMembers = {}) {
+async function restoreMembersToResponsibilities(removedMembers = {}, client = null) {
     try {
         if (!removedMembers || typeof removedMembers !== 'object' || !fs.existsSync(responsibilitiesPath)) {
             return { restored: 0, failed: [] };
@@ -814,6 +1064,7 @@ function restoreMembersToResponsibilities(removedMembers = {}) {
 
         const data = JSON.parse(fs.readFileSync(responsibilitiesPath, 'utf8'));
         let restored = 0;
+        const affectedRespNames = new Set();
         const failed = [];
         for (const [memberId, names] of Object.entries(removedMembers)) {
             for (const name of Array.isArray(names) ? names : []) {
@@ -824,6 +1075,7 @@ function restoreMembersToResponsibilities(removedMembers = {}) {
                 }
                 if (!responsibility.responsibles.includes(memberId)) {
                     responsibility.responsibles.push(memberId);
+                    affectedRespNames.add(name);
                     restored += 1;
                 }
             }
@@ -832,6 +1084,15 @@ function restoreMembersToResponsibilities(removedMembers = {}) {
         if (restored > 0) {
             writeJsonAtomically(responsibilitiesPath, data);
             global.responsibilities = data;
+            const dbManager = getDatabase();
+            if (dbManager?.isInitialized && typeof dbManager.updateResponsibility === 'function') {
+                for (const respName of affectedRespNames) {
+                    await dbManager.updateResponsibility(respName, data[respName]).catch((err) => {
+                        console.warn(`Tasfiyah SQLite responsibility restore failed (${respName}):`, err?.message || err);
+                    });
+                }
+            }
+            if (client?.emit) client.emit('responsibilityUpdate');
         }
         return { restored, failed };
     } catch (error) {
@@ -874,9 +1135,9 @@ async function handleUndoInteraction(interaction, client) {
         .setTitle(failedCount === 0 ? '↩️ **تم التراجع**' : '⚠️ **تم التراجع جزئيًا**')
         .setDescription('تمت محاولة استعادة بيانات عملية التصفية المحفوظة.')
         .addFields(
-            { name: '**أعضاء تمت إعادتهم**', value: `**${undoResult.success}**`, inline: true },
-            { name: '**مسؤوليات تمت إعادتها**', value: `**${undoResult.responsibilityResult?.restored || 0}**`, inline: true },
-            { name: '**تعذر إرجاعهم**', value: `**${failedCount}**`, inline: true }
+            field('Members Restored', `**${undoResult.success}**`, true),
+            field('Responsibilities Restored', `**${undoResult.responsibilityResult?.restored || 0}**`, true),
+            field('Restore Failures', `**${failedCount}**`, true)
         )
         .setTimestamp();
     await safeEditMessage(interaction.message, { embeds: [undoEmbed], components: [] });
@@ -903,6 +1164,67 @@ module.exports = {
         }
 
         const isAdminMode = args?.[0]?.toLowerCase() === 'admin';
+        const isConfigMode = args?.[0]?.toLowerCase() === 'col';
+        const isStatusMode = args?.[0]?.toLowerCase() === 'status';
+        const isProtectMode = args?.[0]?.toLowerCase() === 'protect';
+        const isDmMode = args?.[0]?.toLowerCase() === 'dm';
+        const extraModes = (args || []).slice(1).map((value) => String(value).toLowerCase());
+        const isDryRun = extraModes.includes('preview') || extraModes.includes('dry-run');
+        const refreshMembers = extraModes.includes('refresh');
+        const isRunMode = !isStatusMode && !isConfigMode && !isProtectMode && !isDmMode;
+
+        const cooldownState = checkTasfiyahCooldown(message.guild.id, message.author.id, isRunMode);
+        if (cooldownState.blocked) {
+            if (shouldSendCooldownNotice(message.guild.id, message.author.id)) {
+                const reasonText = cooldownState.reason === 'run'
+                    ? 'تم إنهاء عملية تصفية للتو في هذا السيرفر.'
+                    : cooldownState.reason === 'guild'
+                        ? 'هناك استخدام متكرر للأمر في هذا السيرفر.'
+                        : 'أنت تستخدم الأمر بسرعة.';
+                await message.reply(`**⏳ ${reasonText} انتظر ${cooldownState.remainingSec} ثانية قبل المحاولة مرة أخرى.**`).catch(() => {});
+            }
+            return;
+        }
+        if (isStatusMode) {
+            if (!isOwnerOrBotOwner(message.member)) {
+                await message.reply('**❌ Status متاح لمالك السيرفر أو مالك البوت فقط.**');
+                return;
+            }
+            await message.reply({ embeds: [buildTasfiyahStatusEmbed(message)] });
+            return;
+        }
+        if (isConfigMode) {
+            if (!isOwnerOrBotOwner(message.member)) {
+                await message.reply('**❌ إعداد سماح التصفيه متاح لمالك السيرفر أو مالك البوت فقط.**');
+                return;
+            }
+            await startSeparatePermissionSetup(message);
+            return;
+        }
+        if (isProtectMode) {
+            if (!isOwnerOrBotOwner(message.member)) {
+                await message.reply('**❌ Protect متاح لمالك السيرفر أو مالك البوت فقط.**');
+                return;
+            }
+            await startProtectedRolesSetup(message);
+            return;
+        }
+        if (isDmMode) {
+            if (!isOwnerOrBotOwner(message.member)) {
+                await message.reply('**❌ إعداد DM متاح لمالك السيرفر أو مالك البوت فقط.**');
+                return;
+            }
+            const toggle = String(args?.[1] || '').toLowerCase();
+            if (!['on', 'off'].includes(toggle)) {
+                const current = loadTasfiyahConfig().sendDm ? 'on' : 'off';
+                await message.reply(`**إرسال DM الحالي:** \`${current}\` — استخدم \`تصفيه dm on\` أو \`تصفيه dm off\`.`);
+                return;
+            }
+            const config = loadTasfiyahConfig();
+            saveTasfiyahConfig({ ...config, sendDm: toggle === 'on' });
+            await message.reply(`**✅ تم ${toggle === 'on' ? 'تفعيل' : 'إيقاف'} إرسال الرسائل الخاصة بعد التصفية.**`);
+            return;
+        }
         if (isAdminMode) {
             const adminSettings = loadAdminApplicationSettings();
             const promoteSettings = promoteManager.getSettings();
@@ -935,7 +1257,33 @@ module.exports = {
                 return;
             }
             invalidateUndoOperation(message.guild.id);
-            await startAdminTypeSelection(message, client, adminRoles, releaseLock);
+            const letterAdminRoles = adminRoles.filter((roleId) => {
+                const role = message.guild.roles.cache.get(roleId);
+                return isLetterRole(role) && !isAdministratorRole(role);
+            });
+            if (letterAdminRoles.length === 0) {
+                releaseLock({ skipCooldown: true });
+                await message.reply('**❌ لا توجد رولات إدارية حرفية قابلة للتصفية (تم تجاهل رولات Administrator).**');
+                return;
+            }
+            const visualAdminRoles = adminRoles.filter((roleId) => {
+                const role = message.guild.roles.cache.get(roleId);
+                return !isLetterRole(role) && !isAdministratorRole(role);
+            });
+            await startRoleSelection(message, client, letterAdminRoles, null, {
+                title: 'Admin Letter Roles',
+                description: '**اختر رولًا حرفيًا أو أكثر لتحديد الأعضاء. ستتم إزالة الرول الحرفي والرول الظاهري منهم (ما عدا Administrator).**',
+                logChannelId: promoteSettings?.logChannel,
+                logTitle: 'Admin filter log',
+                removeAllAdminRoles: true,
+                allAdminRoleIds: [...new Set([...visualAdminRoles, ...letterAdminRoles])],
+                resultTitle: 'Admin roles',
+                dmDetailsText: 'تمت تصفيتك وإزالة رولك الإداري الحرفي والظاهري.',
+                removeResponsibilitiesOnSuccess: true,
+                dryRun: isDryRun,
+                refreshMembers,
+                releaseLock
+            });
             return;
         }
 
@@ -969,109 +1317,137 @@ module.exports = {
             logChannelId: settings?.settings?.requestChannel,
             resultTitle: 'Active roles',
             dmDetailsText: 'تم تصفيتك وازاله رولك التفاعلي.',
+            dryRun: isDryRun,
+            refreshMembers,
             releaseLock
         });
     }
 };
 
-async function startAdminTypeSelection(message, client, adminRoleIds, releaseLock) {
-    const typeEmbed = colorManager.createEmbed()
-        .setTitle('تصفيه الإدارة')
-        .setDescription('**اختار نوع الرتب الادارية للتصفية (حرف أو ظواهر).**')
-        .setThumbnail(message.guild.iconURL({ dynamic: true }))
-        .setTimestamp();
+async function startProtectedRolesSetup(message) {
+    const config = loadTasfiyahConfig();
+    const menu = new RoleSelectMenuBuilder()
+        .setCustomId('tasfiyah_protected_roles')
+        .setPlaceholder('اختر الرولات المحمية...')
+        .setMinValues(0)
+        .setMaxValues(25);
+    const sentMessage = await message.channel.send({
+        embeds: [colorManager.createEmbed()
+            .setTitle('Protected Roles')
+            .setDescription('اختر الرولات التي يمنع حذفها من خلال التصفية. اختيار قائمة فارغة يلغي الحماية.')
+            .addFields(field('Current Protected Roles', getApproverRoleMentions(config.protectedRoleIds), false))],
+        components: [new ActionRowBuilder().addComponents(menu)]
+    });
+    const filter = (interaction) => interaction.user.id === message.author.id && interaction.message.id === sentMessage.id;
+    const collector = sentMessage.createMessageComponentCollector({ filter, time: 5 * 60 * 1000, max: 1 });
+    collector.on('collect', async (interaction) => {
+        const protectedRoleIds = [...new Set(interaction.values.map(String))];
+        saveTasfiyahConfig({ ...config, protectedRoleIds });
+        await interaction.update({
+            embeds: [colorManager.createEmbed()
+                .setTitle('Protected Roles Saved')
+                .setDescription('تم تحديث قائمة الرولات المحمية ولن تتم إزالتها أثناء التصفية.')
+                .addFields(field('Protected Roles', getApproverRoleMentions(protectedRoleIds), false))],
+            components: []
+        });
+    });
+    collector.on('end', (_, reason) => {
+        if (reason !== 'limit') safeEditMessage(sentMessage, { components: [] }).catch(() => {});
+    });
+}
 
+async function startSeparatePermissionSetup(message) {
+    const config = loadTasfiyahConfig();
     const typeMenu = new StringSelectMenuBuilder()
-        .setCustomId('tasfiyah_admin_select_type')
-        .setPlaceholder('اختر النوع...')
+        .setCustomId('tasfiyah_col_separate_type')
+        .setPlaceholder('اختر نوع الصلاحية...')
         .setMinValues(1)
         .setMaxValues(2)
-        .addOptions([
-            { label: 'رتب الحرف (Rank)', value: 'rank', description: 'التعامل مع رولات (A , B , C ...)' },
-            { label: 'رتب ظاهرية (Visual)', value: 'visual', description: 'التعامل مع رولات الأسماء والظواهر' }
-        ]);
-
+        .addOptions(
+            { label: 'Interactive', value: 'interactive', description: 'تحديد رولات مستخدمي التصفية التفاعلية' },
+            { label: 'Administrative', value: 'admin', description: 'تحديد رولات مستخدمي التصفية الإدارية' }
+        );
     const sentMessage = await message.channel.send({
-        embeds: [typeEmbed],
+        embeds: [colorManager.createEmbed()
+            .setTitle('Tasfiyah Permissions')
+            .setDescription('اختر نوعًا واحدًا أو النوعين. عند اختيار النوعين ستحدد رولات كل نوع بشكل مستقل.')
+            .addFields(
+                field('Interactive Roles', getApproverRoleMentions(config.interactiveApprovers), false),
+                field('Administrative Roles', getApproverRoleMentions(config.adminApprovers), false),
+                field('Protected Roles', getApproverRoleMentions(config.protectedRoleIds), false)
+            )],
         components: [new ActionRowBuilder().addComponents(typeMenu)]
     });
-
     const filter = (interaction) => interaction.user.id === message.author.id && interaction.message.id === sentMessage.id;
-    const collector = sentMessage.createMessageComponentCollector({ filter, time: 5 * 60 * 1000 });
-
-    collector.on('collect', async (interaction) => {
+    const firstCollector = sentMessage.createMessageComponentCollector({ filter, time: 5 * 60 * 1000, max: 1 });
+    firstCollector.on('collect', async (interaction) => {
+        const types = interaction.values;
+        const selected = {};
         try {
-            if (interaction.customId !== 'tasfiyah_admin_select_type') return;
-
-            const selectedTypes = interaction.values;
-            const selectedBothTypes = selectedTypes.includes('rank') && selectedTypes.includes('visual');
-            const filteredAdminRoles = adminRoleIds.filter((roleId) => {
-                const role = message.guild.roles.cache.get(roleId);
-                if (!role) return false;
-                if (selectedBothTypes) return true;
-                const isRankType = selectedTypes.includes('rank');
-                return (role.name.length <= 3) === isRankType;
-            });
-
-            if (filteredAdminRoles.length === 0) {
-                await interaction.update({
-                    content: '**❌ لا توجد رولات إدارية مطابقة لهذا النوع.**',
-                    embeds: [],
-                    components: []
-                });
-                collector.stop('empty');
-                return;
+            await interaction.deferUpdate();
+            for (const type of types) {
+                const roleIds = await collectPermissionRoles(sentMessage, message, type, filter);
+                if (!roleIds) return;
+                selected[type] = roleIds;
             }
-
-            collector.stop('selected');
-            await interaction.update({ content: '**⏳ انتظر للمعالجة...**', embeds: [], components: [] });
-            const promoteSettings = promoteManager.getSettings();
-
-            if (selectedBothTypes) {
-                const removableAdminRoleIds = await getRemovableRoleIds(message.guild, adminRoleIds);
-                if (removableAdminRoleIds.length === 0) {
-                    await safeEditMessage(sentMessage, {
-                        content: '**❌ لا توجد رولات إدارية قابلة للإزالة من رتبة البوت.**',
-                        embeds: [],
-                        components: []
-                    });
-                    releaseLock?.();
-                    return;
-                }
-
-                await startMemberSelection(sentMessage, message, client, removableAdminRoleIds, {
-                    logChannelId: promoteSettings?.logChannel,
-                    logTitle: 'Admin filter log',
-                    removeAllAdminRoles: true,
-                    removeResponsibilitiesOnSuccess: true,
-                    allAdminRoleIds: removableAdminRoleIds,
-                    resultTitle: 'Admin roles',
-                    dmDetailsText: 'تم تصفيتك وازاله رولك الاداري.',
-                    releaseLock
-                });
-                return;
-            }
-
-            await startRoleSelection(message, client, filteredAdminRoles, null, {
-                title: 'Admin Roles',
-                description: '**اختر الرولات الادارية التي تريد تصفيتها **',
-                logChannelId: promoteSettings?.logChannel,
-                logTitle: 'Admin filter log',
-                removeAllAdminRoles: false,
-                allAdminRoleIds: adminRoleIds,
-                resultTitle: 'Admin roles',
-                dmDetailsText: 'تم تصفيتك وازاله رولك الاداري.',
-                releaseLock
+            const nextConfig = {
+                ...config,
+                interactiveApprovers: selected.interactive || config.interactiveApprovers,
+                adminApprovers: selected.admin || config.adminApprovers
+            };
+            saveTasfiyahConfig(nextConfig);
+            const interactiveSettings = loadSettings();
+            interactiveSettings.settings = interactiveSettings.settings || {};
+            if (selected.interactive) interactiveSettings.settings.approvers = selected.interactive;
+            writeJsonAtomically(interactiveRolesPath, interactiveSettings);
+            const adminSettings = loadAdminApplicationSettings();
+            adminSettings.settings = adminSettings.settings || {};
+            if (selected.admin) adminSettings.settings.approvers = { type: 'roles', list: selected.admin };
+            writeJsonAtomically(adminApplicationsPath, adminSettings);
+            await safeEditMessage(sentMessage, {
+                content: '**✅ تم حفظ الصلاحيات بنجاح.**',
+                embeds: [colorManager.createEmbed()
+                    .setTitle('Permissions Saved')
+                    .setDescription('تم حفظ الصلاحيات لكل نوع بشكل مستقل.')
+                    .addFields(
+                        field('Interactive Roles', getApproverRoleMentions(nextConfig.interactiveApprovers), false),
+                        field('Administrative Roles', getApproverRoleMentions(nextConfig.adminApprovers), false),
+                        field('Next Step', 'استخدم `تصفيه status` لمراجعة الإعدادات.', false)
+                    )],
+                components: []
             });
         } catch (error) {
-            console.error('Error in tasfiyah admin type collector:', error);
+            console.error('Separate tasfiyah permission setup error:', error);
+            await safeEditMessage(sentMessage, { content: '**❌ تعذر حفظ الصلاحيات.**', embeds: [], components: [] });
         }
     });
+    firstCollector.on('end', (_, reason) => {
+        if (reason !== 'limit') safeEditMessage(sentMessage, { components: [] }).catch(() => {});
+    });
+}
 
-    collector.on('end', async (_, reason) => {
-        if (reason === 'selected') return;
-        releaseLock?.();
-        safeEditMessage(sentMessage, { components: [] }).catch(() => {});
+function collectPermissionRoles(sentMessage, message, type, filter) {
+    return new Promise(async (resolve) => {
+        const menu = new RoleSelectMenuBuilder()
+            .setCustomId(`tasfiyah_col_separate_roles_${type}`)
+            .setPlaceholder(`اختر رولات ${type === 'interactive' ? 'Interactive' : 'Administrative'}...`)
+            .setMinValues(1)
+            .setMaxValues(25);
+        await safeEditMessage(sentMessage, {
+            embeds: [colorManager.createEmbed()
+                .setTitle(`${type === 'interactive' ? 'Interactive' : 'Administrative'} Permission Roles`)
+                .setDescription('حدد الرولات المسموح لأعضائها باستخدام هذا النوع.')],
+            components: [new ActionRowBuilder().addComponents(menu)]
+        });
+        const collector = sentMessage.createMessageComponentCollector({ filter, time: 5 * 60 * 1000, max: 1 });
+        collector.on('collect', async (interaction) => {
+            resolve([...new Set(interaction.values.map(String))]);
+            await interaction.deferUpdate().catch(() => {});
+            collector.stop('limit');
+        });
+        collector.on('end', (_, reason) => {
+            if (reason !== 'limit') resolve(null);
+        });
     });
 }
 
@@ -1093,7 +1469,9 @@ async function startRoleSelection(message, client, roleIds, settings, options = 
         logTitle = ' Active log',
         removeAllAdminRoles = false,
         allAdminRoleIds = null,
-        releaseLock = null
+        releaseLock = null,
+        refreshMembers = false,
+        dryRun = false
     } = options;
 
     const buildRoleSelectionEmbed = () => {
@@ -1108,8 +1486,8 @@ async function startRoleSelection(message, client, roleIds, settings, options = 
             .setDescription(description)
             .setThumbnail(message.guild.iconURL({ dynamic: true }))
             .addFields(
-                { name: '**الرولات المختارة**', value: selectedMentions, inline: false },
-                { name: '**الصفحة**', value: `**${currentRolePage + 1} / ${rolePages.length}**`, inline: true },
+                field('Selected Roles', selectedMentions, false),
+                field('Page', `**${currentRolePage + 1} / ${rolePages.length}**`, true),
             )
             .setTimestamp();
     };
@@ -1121,7 +1499,7 @@ async function startRoleSelection(message, client, roleIds, settings, options = 
             return {
                 label: role ? role.name.slice(0, 100) : roleId,
                 value: roleId,
-                description: role ? `ID: ${roleId}` : 'Role not found',
+                description: role ? `Members : ${role.members.size} | ID : ${roleId}`.slice(0, 100) : 'Role not found',
                 default: pageSelected.has(roleId)
             };
         });
@@ -1201,7 +1579,9 @@ async function startRoleSelection(message, client, roleIds, settings, options = 
                     logTitle,
                     removeAllAdminRoles,
                     allAdminRoleIds,
-                    releaseLock
+                    releaseLock,
+                    refreshMembers,
+                    dryRun
                 });
                 return;
             }
@@ -1255,9 +1635,21 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
 
     await safeEditMessage(sentMessage, { content: null, embeds: [loadingEmbed], components: [] });
 
+    let roleGrantHistory = {};
+    try {
+        if (fs.existsSync(roleGrantHistoryPath)) {
+            roleGrantHistory = JSON.parse(fs.readFileSync(roleGrantHistoryPath, 'utf8'));
+        }
+    } catch (historyError) {
+        console.error('Error reading role grant history once in tasfiyah:', historyError);
+    }
+
     let membersMap;
     try {
-        membersMap = await collectMembersForRoles(message.guild, selectedRoleIds);
+        membersMap = await collectMembersForRoles(message.guild, selectedRoleIds, {
+            refreshMembers: Boolean(options.refreshMembers),
+            roleGrantHistory
+        });
     } catch (error) {
         console.error('Error collecting tasfiyah members:', error);
         await safeEditMessage(sentMessage, {
@@ -1279,15 +1671,6 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
     const now = moment().tz('Asia/Riyadh');
     const monthStart = now.clone().startOf('month').valueOf();
 
-    let roleGrantHistory = {};
-    try {
-        if (fs.existsSync(roleGrantHistoryPath)) {
-            roleGrantHistory = JSON.parse(fs.readFileSync(roleGrantHistoryPath, 'utf8'));
-        }
-    } catch (historyError) {
-        console.error('Error reading role grant history once in tasfiyah:', historyError);
-    }
-
     const concurrencyLimit = members.length >= 200 ? 20 : members.length >= 80 ? 15 : 10;
     const auditGrantCache = await buildAuditGrantCache(
         message.guild,
@@ -1297,6 +1680,7 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
     );
 
     let processed = 0;
+    let statsProgressPromise = Promise.resolve();
     const startedAt = Date.now();
     const memberStats = await mapWithConcurrency(members, concurrencyLimit, async (member) => {
         const stats = await dbManager.getMonthlyStats(member.id, message.guild.id);
@@ -1324,7 +1708,9 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
                 .setDescription(`**تمت معالجة ${processed} / ${members.length} عضو (${formatPercent(processed, members.length)})**\n${bar}\n**⏱️ الوقت المتبقي :** ${formatEta(eta)}`)
                 .setThumbnail(message.guild.iconURL({ dynamic: true }))
                 .setTimestamp();
-            safeEditMessage(sentMessage, { embeds: [progressEmbed] }).catch(() => {});
+            statsProgressPromise = statsProgressPromise
+                .then(() => safeEditMessage(sentMessage, { embeds: [progressEmbed] }))
+                .catch(() => {});
         }
 
         return {
@@ -1332,6 +1718,10 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
             voiceTime,
             messages,
             score: Math.floor(voiceTime / 60000) + messages,
+            matchedRoleNames: selectedRoleIds
+                .filter((roleId) => member.roles.cache.has(roleId))
+                .map((roleId) => message.guild.roles.cache.get(roleId)?.name)
+                .filter(Boolean),
             roleAgeText: await getMemberRoleAgeText(message.guild, member.id, selectedRoleIds, auditGrantCache, roleGrantHistory)
         };
     });
@@ -1351,13 +1741,44 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
     let currentPage = 0;
     const selectedMembersByPage = new Map();
 
+    let activeSmartMode = 'smart';
+
+    const buildSmartFilterMenu = () => new StringSelectMenuBuilder()
+        .setCustomId('tasfiyah_members_smart_mode')
+        .setPlaceholder('تحديد تلقائي (الأقل نشاط / رسائل / صوت)...')
+        .addOptions([
+            { label: 'الأقل نشاط (ذكي 20%)', description: 'أقل 20% مع حماية النشطين صوت أو رسائل', value: 'smart', default: activeSmartMode === 'smart' },
+            { label: 'الأقل رسائل (20%)', description: 'تحديد أقل 20% في عدد الرسائل', value: 'messages', default: activeSmartMode === 'messages' },
+            { label: 'الأقل صوت (20%)', description: 'تحديد أقل 20% في وقت الصوت', value: 'voice', default: activeSmartMode === 'voice' },
+            { label: 'صفر نشاط (0 صوت و 0 رسائل)', description: 'الأعضاء بدون أي صوت أو رسائل', value: 'zero', default: activeSmartMode === 'zero' },
+            { label: 'صفر رسائل', description: 'الأعضاء اللي رسائلهم 0', value: 'zero_messages', default: activeSmartMode === 'zero_messages' },
+            { label: 'صفر صوت', description: 'الأعضاء اللي صوتهم 0', value: 'zero_voice', default: activeSmartMode === 'zero_voice' }
+        ]);
+
+    const applySmartSelection = (mode) => {
+        activeSmartMode = mode;
+        const matchedIds = getLowestMemberIdsByMode(cleanedStats, mode);
+        selectedMembersByPage.clear();
+        for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
+            const start = pageIndex * pageSize;
+            const pageData = cleanedStats.slice(start, start + pageSize);
+            selectedMembersByPage.set(
+                pageIndex,
+                new Set(pageData
+                    .filter((stat) => matchedIds.has(stat.member.id))
+                    .map((stat) => stat.member.id))
+            );
+        }
+    };
+
     const buildMembersEmbed = () => {
         const start = currentPage * pageSize;
         const pageData = cleanedStats.slice(start, start + pageSize);
         const description = pageData.map((stat, idx) => {
             const rank = start + idx + 1;
             const voiceTimeFormatted = formatDuration(stat.voiceTime);
-            return `**#${rank}** - <@${stat.member.id}> **[\`${stat.roleAgeText}\`]**\n**<:emoji_85:1442986413510627530> :** ${voiceTimeFormatted} | **<:emoji_85:1442986444712054954> :** **${stat.messages}**`;
+            const matchedRoles = stat.matchedRoleNames?.join(', ') || 'N/A';
+            return `**#${rank}** - <@${stat.member.id}> **[\`${stat.roleAgeText}\`]**\n**Roles :** ${matchedRoles}\n**<:emoji_85:1442986413510627530> :** ${voiceTimeFormatted} | **<:emoji_85:1442986444712054954> :** **${stat.messages}**`;
         }).join('\n\n');
 
         const selectedCount = Array.from(selectedMembersByPage.values())
@@ -1371,17 +1792,20 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
         const selectedPreview = selectedNames.length > 0
             ? `${selectedNames.slice(0, 20).join('، ')}${selectedNames.length > 20 ? ` … و${selectedNames.length - 20} آخرين` : ''}`
             : '**لا يوجد**';
+        const safeSelectedPreview = selectedPreview.length > 1000
+            ? `${selectedPreview.slice(0, 999)}…`
+            : selectedPreview;
 
         return colorManager.createEmbed()
             .setTitle('Active roles')
             .setDescription(description || '**لا يوجد بيانات**')
             .setThumbnail(message.guild.iconURL({ dynamic: true }))
             .addFields(
-                { name: '**المختارون للتصفية**', value: `**${selectedCount}**`, inline: true },
-                { name: '**الصفحة**', value: `**${currentPage + 1} / ${totalPages}**`, inline: true },
-                { name: '**المحددون حاليًا**', value: selectedPreview, inline: false },
-                { name: '**أساس "الأقل نشاط"**', value: '**يحدد أقل 20% من نشاط المجموعة تلقائيًا، مع حماية من لديه نشاط قوي في الفويس أو الشات.**', inline: false },
-                { name: '**تنبيه**', value: '**التحديد والاختيار الذكي يشملان جميع الصفحات، ويمكنك مراجعة القائمة هنا دون التنقل بينها.**', inline: false }
+                field('Selected Members', `**${selectedCount}**`, true),
+                field('Page', `**${currentPage + 1} / ${totalPages}**`, true),
+                field('Current Selection', safeSelectedPreview, false),
+                field('Selection Mode', `**${SMART_MODE_LABELS[activeSmartMode] || SMART_MODE_LABELS.smart}**`, false),
+                field('Note', '**Selection and smart selection include all pages.**', false)
             )
             .setTimestamp();
     };
@@ -1393,7 +1817,7 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
         const options = pageData.map((stat) => ({
             label: stat.member.displayName.slice(0, 100),
             value: stat.member.id,
-            description: `فويس ${formatShortDuration(stat.voiceTime)} • شات ${stat.messages}`.slice(0, 100),
+            description: `Roles : ${(stat.matchedRoleNames?.join(', ') || 'N/A')} | Voice : ${formatShortDuration(stat.voiceTime)} | Chat : ${stat.messages}`.slice(0, 100),
             default: pageSelected.has(stat.member.id)
         }));
 
@@ -1446,6 +1870,7 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
             .setStyle(ButtonStyle.Danger);
 
         return [
+            new ActionRowBuilder().addComponents(buildSmartFilterMenu()),
             new ActionRowBuilder().addComponents(selectAllButton, clearAllButton, selectLowestButton),
             new ActionRowBuilder().addComponents(prevButton, nextButton, applyButton, cancelButton)
         ];
@@ -1469,19 +1894,11 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
                 selectedMembersByPage.set(currentPage, new Set(pageData.map((stat) => stat.member.id)));
             } else if (interaction.customId === 'tasfiyah_members_clear_all') {
                 selectedMembersByPage.set(currentPage, new Set());
+            } else if (interaction.customId === 'tasfiyah_members_smart_mode') {
+                const mode = interaction.values?.[0] || 'smart';
+                applySmartSelection(mode);
             } else if (interaction.customId === 'tasfiyah_members_select_lowest') {
-                const smartLowestIds = getSmartLowestMemberIds(cleanedStats);
-                selectedMembersByPage.clear();
-                for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
-                    const start = pageIndex * pageSize;
-                    const pageData = cleanedStats.slice(start, start + pageSize);
-                    selectedMembersByPage.set(
-                        pageIndex,
-                        new Set(pageData
-                            .filter((stat) => smartLowestIds.has(stat.member.id))
-                            .map((stat) => stat.member.id))
-                    );
-                }
+                applySmartSelection(activeSmartMode);
             } else if (interaction.customId === 'tasfiyah_members_prev' && currentPage > 0) {
                 currentPage -= 1;
             } else if (interaction.customId === 'tasfiyah_members_next' && currentPage < totalPages - 1) {
@@ -1500,8 +1917,8 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
                 }
 
                 collector.stop('apply');
-                await interaction.update({ content: '**⏳ جاري تنفيذ التصفية...**', embeds: [], components: [] });
-                await applyRoleRemoval(sentMessage, message, client, selectedMemberIds, selectedRoleIds, {
+                await interaction.deferUpdate().catch(() => {});
+                await startRemovalPreview(sentMessage, message, client, selectedMemberIds, selectedRoleIds, {
                     ...options,
                     memberSnapshot
                 });
@@ -1515,6 +1932,12 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
             });
         } catch (error) {
             console.error('Error in tasfiyah members collector:', error);
+            if (!interaction.replied && !interaction.deferred) {
+                await interaction.reply({
+                    content: '**❌ تعذر تحديث قائمة الأعضاء. أعد المحاولة، وإذا تكرر الخطأ أخبر المسؤول.**',
+                    ephemeral: true
+                }).catch(() => {});
+            }
         }
     });
 
@@ -1522,6 +1945,88 @@ async function startMemberSelection(sentMessage, message, client, selectedRoleId
         if (reason === 'apply') return;
         releaseLock?.();
         safeEditMessage(sentMessage, { components: [] }).catch(() => {});
+    });
+}
+
+async function startRemovalPreview(sentMessage, message, client, selectedMemberIds, selectedRoleIds, options = {}) {
+    const memberIds = [...new Set(selectedMemberIds)];
+    const removalRoleIds = options.removeAllAdminRoles && Array.isArray(options.allAdminRoleIds)
+        ? [...new Set(options.allAdminRoleIds)]
+        : [...new Set(selectedRoleIds)];
+    const protectedRoleIds = new Set(loadTasfiyahConfig().protectedRoleIds);
+    const removableRoleIds = removalRoleIds.filter((roleId) => !protectedRoleIds.has(roleId));
+    const roleMentions = formatRoleMentions(removableRoleIds, message.guild);
+    const memberPreview = memberIds.slice(0, 10).map((memberId) => `<@${memberId}>`).join('، ');
+    const isLargeOperation = memberIds.length >= 50;
+    const previewEmbed = colorManager.createEmbed()
+        .setTitle(options.dryRun ? 'Tasfiyah Dry Run' : 'Tasfiyah Preview')
+        .setDescription('هذه معاينة نهائية للعملية. راجع البيانات ثم اختر Confirm أو Cancel.')
+        .addFields(
+            field('Members', `**${memberIds.length}**`, true),
+            field('Member Preview', `${memberPreview}${memberIds.length > 10 ? ` … و${memberIds.length - 10} more` : ''}`, false),
+            field('Roles', roleMentions, false),
+            field('Protected Roles', protectedRoleIds.size > 0 ? formatRoleMentions(removalRoleIds.filter((roleId) => protectedRoleIds.has(roleId)), message.guild) : '**None**', false),
+            field('Operation', options.removeAllAdminRoles ? 'Administrative cleanup' : 'Interactive cleanup', true),
+            field('Responsibilities', options.removeResponsibilitiesOnSuccess ? 'Will be removed after successful cleanup' : 'No changes', true),
+            field('Warning', isLargeOperation ? '**Large operation** : سيتم تعديل عدد كبير من الأعضاء، راجع الاختيار بعناية.' : 'سيتم تعديل الأعضاء بعد التأكيد.', false)
+        )
+        .setTimestamp();
+    if (options.dryRun) {
+        previewEmbed.addFields(field('Execution', 'Dry Run فقط : لم يتم تعديل أي عضو.', false));
+        await safeEditMessage(sentMessage, { content: '**Dry Run completed.**', embeds: [previewEmbed], components: [] });
+        options.releaseLock?.();
+        return;
+    }
+    const confirmButton = new ButtonBuilder()
+        .setCustomId('tasfiyah_preview_confirm')
+        .setLabel(isLargeOperation ? 'Confirm large operation' : 'Confirm')
+        .setStyle(ButtonStyle.Success);
+    const cancelButton = new ButtonBuilder()
+        .setCustomId('tasfiyah_preview_cancel')
+        .setLabel('Cancel')
+        .setStyle(ButtonStyle.Danger);
+    await safeEditMessage(sentMessage, {
+        content: null,
+        embeds: [previewEmbed],
+        components: [new ActionRowBuilder().addComponents(confirmButton, cancelButton)]
+    });
+
+    let finished = false;
+    const collector = sentMessage.createMessageComponentCollector({
+        filter: (interaction) => interaction.user.id === message.author.id && interaction.message.id === sentMessage.id,
+        time: 2 * 60 * 1000,
+        max: 1
+    });
+    collector.on('collect', async (interaction) => {
+        finished = true;
+        if (interaction.customId === 'tasfiyah_preview_cancel') {
+            await interaction.update({ content: '**تم إلغاء العملية.**', embeds: [], components: [] });
+            options.releaseLock?.();
+            collector.stop('cancelled');
+            return;
+        }
+        const freshExecutor = await message.guild.members.fetch({ user: message.author.id, force: true }).catch(() => message.member);
+        const stillAllowed = options.removeAllAdminRoles
+            ? canUseAdminFilter(freshExecutor, loadAdminApplicationSettings())
+            : hasPermission(freshExecutor, loadSettings());
+        if (!stillAllowed) {
+            await interaction.update({ content: '**❌ لم تعد تملك صلاحية تنفيذ هذه التصفية.**', embeds: [], components: [] });
+            options.releaseLock?.();
+            collector.stop('unauthorized');
+            return;
+        }
+        await interaction.update({ content: '**⏳ جاري تنفيذ التصفية...**', embeds: [], components: [] });
+        collector.stop('confirmed');
+        await applyRoleRemoval(sentMessage, message, client, memberIds, selectedRoleIds, {
+            ...options,
+            executor: freshExecutor
+        });
+    });
+    collector.on('end', (_, reason) => {
+        if (!finished || reason === 'time') {
+            options.releaseLock?.();
+            safeEditMessage(sentMessage, { content: '**انتهت مهلة المعاينة وتم إلغاء العملية تلقائيًا.**', embeds: [], components: [] }).catch(() => {});
+        }
     });
 }
 
@@ -1544,6 +2049,8 @@ async function applyRoleRemoval(sentMessage, message, client, selectedMemberIds,
 
 async function applyRoleRemovalInternal(sentMessage, message, client, selectedMemberIds, selectedRoleIds, options = {}) {
     const totalMembers = new Set(selectedMemberIds).size;
+    const operationId = `TAS-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    const operationStartedAt = Date.now();
     selectedMemberIds = [...new Set(selectedMemberIds)];
     let successCount = 0;
     let failedCount = 0;
@@ -1558,8 +2065,9 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
     const failedMembers = [];
     const skippedMembers = [];
     const departedMembers = [];
-    const executor = message.member;
+    const executor = options.executor || message.member;
     const isGuildOwner = message.guild.ownerId === message.author.id;
+    const botOwnersSet = new Set(getBotOwners().map(String));
     const botMember = message.guild.members.me || await message.guild.members.fetchMe().catch(() => null);
     const botHighestPosition = botMember?.roles?.highest?.position ?? -1;
     const logChannelId = options.logChannelId || null;
@@ -1567,6 +2075,10 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
     const removeAllAdminRoles = options.removeAllAdminRoles || false;
     const removeResponsibilitiesOnSuccess = options.removeResponsibilitiesOnSuccess || false;
     const allAdminRoleIds = Array.isArray(options.allAdminRoleIds) ? options.allAdminRoleIds : [];
+    const tasfiyahConfig = loadTasfiyahConfig();
+    const protectedRoleIds = new Set(tasfiyahConfig.protectedRoleIds);
+    const sendDmEnabled = tasfiyahConfig.sendDm !== false;
+    let protectedRolesSkippedCount = 0;
     const resultTitle = options.resultTitle || 'Active roles';
     const dmDetailsText = options.dmDetailsText || 'تم تصفيتك وازاله رولك التفاعلي.';
     const releaseLock = options.releaseLock;
@@ -1586,11 +2098,11 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
     const progressEmbed = colorManager.createEmbed()
         .setTitle('🧹 **بدء تنفيذ التصفية**')
         .setDescription(
-            `**المحددون:** ${totalMembers}\n` +
-            '**تمت المعالجة:** 0 / ' + totalMembers + ' (0%)\n' +
-            '**نجاح:** 0 | **نجح بعد إعادة المحاولة:** 0 | **فشل تقني:** 0 | **غادروا:** 0 | **تجاوز:** 0\n' +
-            `**التوازي:** ${concurrencyLimit} أعضاء في نفس الوقت\n` +
-            '**الوقت المتوقع:** يتم حسابه بعد بدء المعالجة...'
+            `**Members :** ${totalMembers}\n` +
+            '**Processed :** 0 / ' + totalMembers + ' (0%)\n' +
+            '**Success :** 0 | **Retried :** 0 | **Technical Failures :** 0 | **Departed :** 0 | **Skipped :** 0\n' +
+            `**Concurrency :** ${concurrencyLimit} members في نفس الوقت\n` +
+            '**Estimated Time :** يتم الحساب بعد بدء المعالجة...'
         )
         .setThumbnail(message.guild.iconURL({ dynamic: true }))
         .setTimestamp();
@@ -1621,13 +2133,13 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
         const updateEmbed = colorManager.createEmbed()
             .setTitle(processed >= totalMembers ? '✅ **اكتملت التصفية**' : '🧹 **تنفيذ التصفية**')
             .setDescription(
-                `**المحددون:** ${totalMembers}\n` +
-                `**تمت المعالجة:** ${processed} / ${totalMembers} (${formatPercent(processed, totalMembers)})\n` +
-                `**نجاح:** ${liveSuccessCount} | **بعد Retry:** ${liveRetriedSuccessCount} | **فشل تقني:** ${liveFailedCount} | **غادروا:** ${liveDepartedCount} | **تجاوز:** ${liveSkippedCount}\n` +
+                `**Members :** ${totalMembers}\n` +
+                `**Processed :** ${processed} / ${totalMembers} (${formatPercent(processed, totalMembers)})\n` +
+                `**Success :** ${liveSuccessCount} | **Retried :** ${liveRetriedSuccessCount} | **Technical Failures :** ${liveFailedCount} | **Departed :** ${liveDepartedCount} | **Skipped :** ${liveSkippedCount}\n` +
                 `${bar}\n` +
-                `**التوازي:** ${concurrencyLimit} أعضاء في نفس الوقت\n` +
-                `**الوقت المتوقع المتبقي:** ${processed > 0 ? formatEta(eta) : 'يتم الحساب...'}\n` +
-                `**السرعة:** ${processed > 0 ? `${(processed / Math.max(elapsed / 1000, 1)).toFixed(1)} عضو/ث` : 'يتم الحساب...'}`
+                `**Concurrency :** ${concurrencyLimit} members في نفس الوقت\n` +
+                `**ETA :** ${processed > 0 ? formatEta(eta) : 'يتم الحساب...'}\n` +
+                `**Speed :** ${processed > 0 ? `${(processed / Math.max(elapsed / 1000, 1)).toFixed(1)} members/sec` : 'يتم الحساب...'}`
             )
             .setThumbnail(message.guild.iconURL({ dynamic: true }))
             .setTimestamp();
@@ -1649,11 +2161,23 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
             return { status: 'failed', memberId, reason: 'تعذر جلب العضو.' };
         }
 
+        if (member.id === message.guild.ownerId || botOwnersSet.has(String(member.id))) {
+            return { status: 'skipped', memberId, reason: 'محمي: مالك السيرفر أو البوت.' };
+        }
+
         const roleSource = removeAllAdminRoles ? allAdminRoleIds : selectedRoleIds;
+        const skippedProtectedForMember = roleSource.filter((roleId) =>
+            protectedRoleIds.has(String(roleId)) && member.roles.cache.has(roleId)
+        );
+        if (skippedProtectedForMember.length > 0) {
+            protectedRolesSkippedCount += skippedProtectedForMember.length;
+        }
         const rolesToRemove = roleSource
             .map((roleId) => message.guild.roles.cache.get(roleId))
             .filter((role) => role
                 && !role.managed
+                && !isAdministratorRole(role)
+                && !protectedRoleIds.has(role.id)
                 && role.position < botHighestPosition
                 && member.roles.cache.has(role.id));
 
@@ -1731,7 +2255,7 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
             : removedRoleEntries.length <= 150
                 ? 6
                 : 8;
-    if (removedRoleEntries.length > 0) {
+    if (sendDmEnabled && removedRoleEntries.length > 0) {
         const dmEmbedData = colorManager.createEmbed()
             .setTitle(resultTitle)
             .addFields(
@@ -1739,7 +2263,7 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
             )
             .setTimestamp();
         await mapWithConcurrency(removedRoleEntries, dmConcurrency, async (entry) => {
-            const member = entry.member || await message.guild.members.fetch(entry.memberId).catch(() => null);
+            const member = entry.member || message.guild.members.cache.get(entry.memberId) || await message.guild.members.fetch(entry.memberId).catch(() => null);
             if (!member) {
                 dmFailedCount += 1;
                 return;
@@ -1760,26 +2284,29 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
         .setDescription('**تم الانتهاء من تنفيذ التصفية.**')
         .setThumbnail(message.guild.iconURL({ dynamic: true }))
         .addFields(
-            { name: '**المحددون**', value: `**${totalMembers}**`, inline: true },
-            { name: '**نجاح**', value: `**${successCount}**`, inline: true },
-            { name: '**نجح بعد Retry**', value: `**${retriedSuccessCount}**`, inline: true },
-            { name: '**فشل تقني**', value: `**${failedCount}**`, inline: true },
-            { name: '**غادروا السيرفر**', value: `**${departedCount}**`, inline: true },
-            { name: '**تم تجاوزهم**', value: `**${skippedCount}**`, inline: true },
-            { name: '**DM مرسل**', value: `**${dmSentCount}**`, inline: true },
-            { name: '**DM فاشل**', value: `**${dmFailedCount}**`, inline: true }
+            field('Operation ID', operationId, false),
+            field('Members', `**${totalMembers}**`, true),
+            field('Success', `**${successCount}**`, true),
+            field('Retried Success', `**${retriedSuccessCount}**`, true),
+            field('Technical Failures', `**${failedCount}**`, true),
+            field('Departed', `**${departedCount}**`, true),
+            field('Skipped', `**${skippedCount}**`, true),
+            field('Protected Roles Skipped', `**${protectedRolesSkippedCount}**`, true),
+            field('DM Sent', `**${dmSentCount}**`, true),
+            field('DM Failed', `**${dmFailedCount}**`, true),
+            field('Duration', formatEta(Date.now() - operationStartedAt), true)
         )
         .setTimestamp();
 
     if (removeResponsibilitiesOnSuccess && successMemberIds.length > 0) {
-        const responsibilityCleanup = removeMembersFromResponsibilities(successMemberIds);
+        const responsibilityCleanup = await removeMembersFromResponsibilities(successMemberIds, client);
 
         if (responsibilityCleanup.changed) {
             removedMembersForUndo = responsibilityCleanup.removedMembers || {};
             const removedCount = responsibilityCleanup.removedEntries
                 .reduce((sum, entry) => sum + entry.count, 0);
             resultEmbed.addFields({
-                name: '**المسؤوليات المزالة تلقائيًا**',
+                name: '**Responsibilities Removed**',
                 value: `**${removedCount}**`,
                 inline: true
             });
@@ -1813,6 +2340,7 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
             collector: undoCollector,
             executorId: message.author.id,
             token: sentMessage.id,
+            operationId,
             logChannelId,
             removedRoleEntries,
             removedMembers: removedMembersForUndo
@@ -1834,12 +2362,13 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
                 .setTitle(!undoHasFailures ? '↩️ **تم التراجع**' : '⚠️ **تم التراجع جزئيًا**')
                 .setDescription('تمت محاولة إعادة الرولات التي أزيلت في هذه العملية فقط.')
                 .addFields(
-                    { name: '**أعضاء تمت إعادتهم**', value: `**${undoResult.success}**`, inline: true },
-                    { name: '**تعذر إرجاعهم**', value: `**${undoResult.failed.length}**`, inline: true },
-                    { name: '**مسؤوليات تمت إعادتها**', value: `**${undoResult.responsibilityResult?.restored || 0}**`, inline: true }
+                    field('Members Restored', `**${undoResult.success}**`, true),
+                    field('Restore Failures', `**${undoResult.failed.length}**`, true),
+                    field('Responsibilities Restored', `**${undoResult.responsibilityResult?.restored || 0}**`, true)
                 )
                 .setTimestamp();
             await safeEditMessage(sentMessage, { embeds: [undoEmbed], components: [] }).catch(() => {});
+            updatePersistedUndo(message.guild.id, { status: 'completed', updatedAt: Date.now() });
             undoOperation.cleanup();
             const failedResponsibilityLines = (undoResult.responsibilityResult?.failed || [])
                 .filter((item) => item.memberId)
@@ -1888,15 +2417,18 @@ async function applyRoleRemovalInternal(sentMessage, message, client, selectedMe
                 .setTitle(logTitle)
                 .setThumbnail(message.guild.iconURL({ dynamic: true }))
                 .addFields(
-                    { name: '**المنفذ**', value: `<@${message.author.id}>`, inline: true },
-                    { name: '**عدد الأعضاء**', value: `**${totalMembers}**`, inline: true },
-                    { name: '**نجاح**', value: `**${successCount}**`, inline: true },
-                    { name: '**نجح بعد Retry**', value: `**${retriedSuccessCount}**`, inline: true },
-                    { name: '**فشل تقني**', value: `**${failedCount}**`, inline: true },
-                    { name: '**غادروا السيرفر**', value: `**${departedCount}**`, inline: true },
-                    { name: '**تجاوز**', value: `**${skippedCount}**`, inline: true },
-                    { name: '**DM مرسل**', value: `**${dmSentCount}**`, inline: true },
-                    { name: '**DM فاشل**', value: `**${dmFailedCount}**`, inline: true }
+                    field('Operation ID', operationId, false),
+                    field('Executor', `<@${message.author.id}>`, true),
+                    field('Members', `**${totalMembers}**`, true),
+                    field('Success', `**${successCount}**`, true),
+                    field('Retried Success', `**${retriedSuccessCount}**`, true),
+                    field('Technical Failures', `**${failedCount}**`, true),
+                    field('Departed', `**${departedCount}**`, true),
+                    field('Skipped', `**${skippedCount}**`, true),
+                    field('Protected Roles Skipped', `**${protectedRolesSkippedCount}**`, true),
+                    field('DM Sent', `**${dmSentCount}**`, true),
+                    field('DM Failed', `**${dmFailedCount}**`, true),
+                    field('Duration', formatEta(Date.now() - operationStartedAt), true)
                 )
                 .setTimestamp();
             await logChannel.send({ embeds: [logEmbed] }).catch(() => {});
