@@ -909,11 +909,12 @@ async function syncResponsibilityMembersForGuild(guild, responsibilityNames) {
             responsibilitiesChanged = true;
             changedNames.add(name);
             if (dbManager.isInitialized) {
-                Promise.resolve(dbManager.updateResponsibility(name, updated))
-                    .then(saved => {
-                        if (saved === false) console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات.`);
-                    })
-                    .catch(error => console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات:`, error?.message || error));
+                try {
+                    const saved = await dbManager.updateResponsibility(name, updated);
+                    if (!saved) console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات.`);
+                } catch (error) {
+                    console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات:`, error?.message || error);
+                }
             }
             if (result.removedIds.length) {
                 console.log(`🧹 تمت مزامنة مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${result.removedIds.join(', ')}`);
@@ -932,11 +933,36 @@ async function syncResponsibilityMembersForGuild(guild, responsibilityNames) {
         console.error('تعذر حفظ القائمة المنقحة للمسؤولين إلى ملف JSON.');
     }
     if (changedNames.size) {
-        updateResponsibilitiesEmbedForGuild(guild.id).catch(error =>
-            console.error('تعذر تحديث لوحة المسؤوليات بعد مزامنة الأعضاء:', error?.message || error));
+        try {
+            await updateResponsibilitiesEmbedForGuild(guild.id);
+        } catch (error) {
+            console.error('تعذر تحديث لوحة المسؤوليات بعد مزامنة الأعضاء:', error?.message || error);
+        }
         client.emit('responsibilityUpdate');
     }
     return [...changedNames];
+}
+
+let responsibilityMembershipAuditRunning = false;
+let responsibilityMembershipAuditInterval = null;
+
+async function auditResponsibilityMembership(reason = 'scheduled') {
+    if (responsibilityMembershipAuditRunning) return;
+    responsibilityMembershipAuditRunning = true;
+    try {
+        const guilds = [...client.guilds.cache.values()];
+        const results = await Promise.allSettled(
+            guilds.map(guild => syncResponsibilityMembersForGuild(guild))
+        );
+        for (const result of results) {
+            if (result.status === 'rejected') {
+                console.error(`[RESP-MEMBERS] تعذر تدقيق العضوية (${reason}):`, result.reason?.message || result.reason);
+            }
+        }
+        console.log(`[RESP-MEMBERS] اكتمل تدقيق عضوية المسؤولين والمشرفين (${reason}).`);
+    } finally {
+        responsibilityMembershipAuditRunning = false;
+    }
 }
 
 
@@ -2193,6 +2219,19 @@ client.once(Events.ClientReady, async () => {
     // تحديث رسالة المسؤوليات فور جاهزية البوت، ثم إعادة المحاولة بعد دقيقتين.
     await ensureRespMessageFreshness(client, 'startup');
 
+    // نظّف الأعضاء القدامى بالخلفية؛ الاختصارات لا تنتظر طلبات التحقق.
+    setImmediate(() => {
+      auditResponsibilityMembership('startup').catch(error =>
+        console.error('[RESP-MEMBERS] فشل تدقيق البداية:', error?.message || error));
+    });
+    if (!responsibilityMembershipAuditInterval) {
+      responsibilityMembershipAuditInterval = setInterval(() => {
+        auditResponsibilityMembership('periodic').catch(error =>
+          console.error('[RESP-MEMBERS] فشل التدقيق الدوري:', error?.message || error));
+      }, 6 * 60 * 60 * 1000);
+      responsibilityMembershipAuditInterval.unref?.();
+    }
+
     // فحص وتحديث رسالة المسؤوليات بعد بدء التشغيل بدقيقتين (إعادة محاولة آمنة)
     setTimeout(async () => {
       await ensureRespMessageFreshness(client, 'startup+2m');
@@ -3397,8 +3436,6 @@ client.on('messageCreate', async message => {
         }
       }
 
-      await syncResponsibilityMembersForGuild(message.guild, [matchedResponsibility]);
-      resp = global.responsibilities?.[matchedResponsibility] || resp;
       const responsibles = [...new Set((Array.isArray(resp?.responsibles) ? resp.responsibles : [])
         .map(normalizeDiscordId)
         .filter(Boolean))];
@@ -4538,16 +4575,16 @@ client.on('guildMemberRemove', async (member) => {
     try {
         console.log(`📤 عضو غادر السيرفر: ${member.displayName} (${member.id})`);
 
+        const assignmentRemoval = await removeMemberFromResponsibilityAssignmentsOnLeave(member);
+        if (assignmentRemoval.responsibilities.length || assignmentRemoval.supervisors.length) {
+            console.log(`🧹 تمت إزالة العضو ${member.id} فورًا من المسؤوليات (${assignmentRemoval.responsibilities.join('، ') || 'لا يوجد'}) والإشراف (${assignmentRemoval.supervisors.join('، ') || 'لا يوجد'})`);
+        }
+
         try {
             const bonusCommand = client.commands.get('bonus');
             if (bonusCommand?.handleMemberLeave) await bonusCommand.handleMemberLeave(member);
         } catch (bonusLeaveError) {
             console.error('❌ خطأ في حفظ رصيد البونس عند مغادرة العضو:', bonusLeaveError);
-        }
-
-        const assignmentRemoval = await removeMemberFromResponsibilityAssignmentsOnLeave(member);
-        if (assignmentRemoval.responsibilities.length || assignmentRemoval.supervisors.length) {
-            console.log(`🧹 تمت إزالة العضو ${member.id} فورًا من المسؤوليات (${assignmentRemoval.responsibilities.join('، ') || 'لا يوجد'}) والإشراف (${assignmentRemoval.supervisors.join('، ') || 'لا يوجد'})`);
         }
         const tracker = getResponsibilityLeaveTracker();
         if (!tracker.guilds[member.guild.id]) tracker.guilds[member.guild.id] = { leftAtByUser: {}, removedByUser: {} };
@@ -5997,8 +6034,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(supervisorCooldownLeft / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: 64 }).catch(() => {});
         return;
       }
-      const { getSupervisors, reconcileSupervisorsWithGuild } = require('./utils/responsibilitySupervisors.js');
-      await reconcileSupervisorsWithGuild(interaction.guild, callData.responsibilityName);
+      const { getSupervisors } = require('./utils/responsibilitySupervisors.js');
       const supervisorData = getSupervisors(callData.guildId, callData.responsibilityName);
       const supervisorMentions = [
         ...supervisorData.userIds.map(id => `<@${id}>`),
