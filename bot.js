@@ -202,6 +202,11 @@ const {
     buildDesiredRoleAssignments,
     collectActualRoleMemberIds
 } = require('./utils/responsibilityRoleReconciler');
+const {
+    countAssignedMembers,
+    shouldRestoreResponsibilitySnapshot,
+    getResponsibilityNamesForGuild
+} = require('./utils/responsibilityRecovery');
 const { ownersPath, normalizeIds, loadOwners, saveOwners } = require('./utils/ownersStore');
 let interactiveRolesManager;
 const responsibilityRoleSyncTimers = new Map();
@@ -808,6 +813,9 @@ async function removeInactiveResponsiblesForGuild(guild, now = Date.now()) {
     guildTracker.removedByUser = guildTracker.removedByUser || {};
 
     const responsibilities = readJSONFile(DATA_FILES.responsibilities, {});
+    const guildResponsibilityNames = new Set(
+        getResponsibilityNamesForGuild(responsibilities, guild.roles.cache.keys())
+    );
     let changed = false;
 
     for (const [userId, leftAtRaw] of Object.entries(guildTracker.leftAtByUser)) {
@@ -816,7 +824,8 @@ async function removeInactiveResponsiblesForGuild(guild, now = Date.now()) {
 
         const removedFrom = [];
         for (const [respName, respData] of Object.entries(responsibilities)) {
-            if (!Array.isArray(respData?.responsibles) || !respData.responsibles.includes(userId)) continue;
+            if (!guildResponsibilityNames.has(respName)) continue;
+            if (!Array.isArray(respData?.responsibles) || !respData.responsibles.map(String).includes(String(userId))) continue;
             respData.responsibles = respData.responsibles.filter((id) => String(id) !== String(userId));
             removedFrom.push(respName);
             changed = true;
@@ -850,7 +859,11 @@ async function removeMemberFromResponsibilityAssignmentsOnLeave(member) {
     const userId = String(member.id);
     const responsibilities = readJSONFile(DATA_FILES.responsibilities, {});
     const removedResponsibilities = [];
+    const guildResponsibilityNames = new Set(
+        getResponsibilityNamesForGuild(responsibilities, member.guild.roles.cache.keys())
+    );
     for (const [name, config] of Object.entries(responsibilities)) {
+        if (!guildResponsibilityNames.has(name)) continue;
         if (!Array.isArray(config?.responsibles)) continue;
         const next = config.responsibles.map(String).filter(id => id !== userId);
         if (next.length !== config.responsibles.length) {
@@ -2095,19 +2108,107 @@ function scheduleResponsibilityRoleSync(client, reason = 'responsibility update'
     responsibilityRoleSyncTimers.set(key, timer);
 }
 
-client.on('responsibilityUpdate', () => scheduleResponsibilityRoleSync(client));
+client.on('responsibilityUpdate', () => {
+    if (global.responsibilityRecoveryInProgress) return;
+    scheduleResponsibilityRoleSync(client);
+});
 client.on('guildCreate', () => scheduleResponsibilityRoleSync(client, 'new guild'));
-// Full safety audit is a daily fallback. Normal changes trigger a debounced
-// reconciliation through responsibilityUpdate instead of scanning all guilds every 15 minutes.
-const responsibilityRoleAuditInterval = setInterval(() => {
-    syncAllResponsibilityRoles(client).catch(error => console.error('[RESP-RECONCILE] فشل الفحص الدوري:', error));
-}, 24 * 60 * 60 * 1000);
-responsibilityRoleAuditInterval.unref?.();
+// لا يوجد تدقيق عضوية شامل أو دوري عبر السيرفرات؛ التحديثات المرتبطة فقط هي التي تحرك المزامنة.
 global.waitForResponsibilityRoleSyncIdle = async () => {
     while (responsibilityRoleSyncRunning) {
         await new Promise(resolve => setTimeout(resolve, 100));
     }
 };
+
+async function restoreResponsibilitiesFromSnapshotIfNeeded(dbReady) {
+    const snapshotPath = path.join(__dirname, 'data', 'backups', 'responsibilities-recovery-snapshot.json');
+    const completedMarkerPath = path.join(dataDir, '.responsibilities-recovery-v1.json');
+    const pendingMarkerPath = `${completedMarkerPath}.pending`;
+    if (!fs.existsSync(snapshotPath)) return false;
+
+    const snapshot = readJSONFile(snapshotPath, null);
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
+    const snapshotCount = countAssignedMembers(snapshot);
+    const currentCount = countAssignedMembers(global.responsibilities || {});
+    const alreadyCompleted = fs.existsSync(completedMarkerPath);
+    const pending = fs.existsSync(pendingMarkerPath);
+
+    if (!shouldRestoreResponsibilitySnapshot({ currentCount, snapshotCount, alreadyCompleted, pending })) {
+        if (!alreadyCompleted && !pending && currentCount > 0 && snapshotCount > 0) {
+            try {
+                fs.writeFileSync(completedMarkerPath, JSON.stringify({
+                    status: 'skipped-existing-data',
+                    recordedAt: new Date().toISOString(),
+                    currentAssignments: currentCount
+                }, null, 2));
+            } catch (error) {
+                console.warn('[RESP-RECOVERY] تعذر حفظ علامة تخطي الاستعادة:', error?.message || error);
+            }
+        }
+        return false;
+    }
+
+    if (!pending) {
+        fs.writeFileSync(pendingMarkerPath, JSON.stringify({
+            status: 'pending',
+            startedAt: new Date().toISOString(),
+            source: 'bundled GitHub recovery snapshot',
+            snapshotAssignments: snapshotCount
+        }, null, 2));
+    }
+
+    const current = global.responsibilities || {};
+    const mergedSnapshot = Object.fromEntries(Object.entries(snapshot).map(([name, snapshotConfig]) => {
+        const currentConfig = current[name] || {};
+        const responsibles = [...new Set([
+            ...(Array.isArray(snapshotConfig?.responsibles) ? snapshotConfig.responsibles : []),
+            ...(Array.isArray(currentConfig?.responsibles) ? currentConfig.responsibles : [])
+        ].map(String))];
+        return [name, { ...snapshotConfig, ...currentConfig, responsibles }];
+    }));
+
+    if (!dbReady || !dbManager.isInitialized) {
+        global.responsibilities = { ...current, ...mergedSnapshot };
+        if (!writeJSONFile(DATA_FILES.responsibilities, global.responsibilities)) {
+            throw new Error('تعذرت كتابة لقطة المسؤوليات إلى ملف JSON');
+        }
+        console.warn('[RESP-RECOVERY] الاستعادة محفوظة في JSON وتنتظر جاهزية SQLite؛ ستُعاد المحاولة بسبب العلامة المعلقة.');
+        return false;
+    }
+
+    const previousRecoveryState = Boolean(global.responsibilityRecoveryInProgress);
+    global.responsibilityRecoveryInProgress = true;
+    try {
+        for (const [name, config] of Object.entries(mergedSnapshot)) {
+            const saved = await dbManager.updateResponsibility(name, config);
+            if (!saved) throw new Error(`تعذر حفظ المسؤولية «${name}» في SQLite`);
+        }
+
+        const verified = await dbManager.getResponsibilities();
+        const verifiedSnapshotCount = countAssignedMembers(
+            Object.fromEntries(Object.keys(snapshot).map(name => [name, verified[name]]))
+        );
+        if (verifiedSnapshotCount < snapshotCount) {
+            throw new Error(`التحقق بعد الاستعادة وجد ${verifiedSnapshotCount} تعيينًا من أصل ${snapshotCount}`);
+        }
+        if (!writeJSONFile(DATA_FILES.responsibilities, verified)) {
+            throw new Error('تعذرت مزامنة المسؤوليات المستعادة إلى JSON');
+        }
+
+        global.responsibilities = verified;
+        fs.writeFileSync(completedMarkerPath, JSON.stringify({
+            status: 'completed',
+            completedAt: new Date().toISOString(),
+            source: 'bundled GitHub recovery snapshot',
+            restoredAssignments: verifiedSnapshotCount
+        }, null, 2));
+        try { fs.unlinkSync(pendingMarkerPath); } catch (_) {}
+        console.log(`[RESP-RECOVERY] تمت استعادة والتحقق من ${verifiedSnapshotCount} تعيينًا من اللقطة المرفقة.`);
+        return true;
+    } finally {
+        global.responsibilityRecoveryInProgress = previousRecoveryState;
+    }
+}
 
 client.once(Events.ClientReady, async () => {
   try {
@@ -2125,6 +2226,11 @@ client.once(Events.ClientReady, async () => {
 
     const dbReady = await safeInitializeMainDatabase('client-ready', 10000);
     global.responsibilities = dbReady ? await dbManager.getResponsibilities() : readJSONFile(DATA_FILES.responsibilities, {});
+    try {
+      await restoreResponsibilitiesFromSnapshotIfNeeded(dbReady);
+    } catch (recoveryError) {
+      console.error('[RESP-RECOVERY] فشلت الاستعادة؛ بقيت العلامة المعلقة لإعادة المحاولة:', recoveryError?.message || recoveryError);
+    }
     if (dbReady) {
       try { await client.commands.get('mention')?.initialize?.(client); }
       catch (error) { console.error('[Mention] Persistent storage/bootstrap failed; enforcement stays disabled:', error?.message || error); }
