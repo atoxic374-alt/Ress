@@ -207,6 +207,7 @@ const {
     shouldRestoreResponsibilitySnapshot,
     getResponsibilityNamesForGuild
 } = require('./utils/responsibilityRecovery');
+const { reconcileResponsibilitiesAcrossGuilds } = require('./utils/responsibilityMembers');
 const { ownersPath, normalizeIds, loadOwners, saveOwners } = require('./utils/ownersStore');
 let interactiveRolesManager;
 const responsibilityRoleSyncTimers = new Map();
@@ -803,6 +804,62 @@ async function updateResponsibilitiesEmbedForGuild(guildId) {
     }
 }
 
+function getLinkedGuildsForResponsibility(config, targetClient = client) {
+    const roleIds = getResponsibilityRoleIds(config).map(String);
+    if (!roleIds.length) return [];
+    return [...targetClient.guilds.cache.values()].filter(guild =>
+        roleIds.some(roleId => guild.roles.cache.has(roleId))
+    );
+}
+
+async function reconcileResponsibilityMembership(targetClient, reason = 'scheduled check') {
+    if (!dbManager.isInitialized || global.responsibilityMembershipAuditRunning) return false;
+    global.responsibilityMembershipAuditRunning = true;
+    try {
+        const responsibilities = await dbManager.getResponsibilities();
+        const result = await reconcileResponsibilitiesAcrossGuilds(
+            targetClient.guilds.cache.values(),
+            responsibilities
+        );
+        if (!result.changed) return false;
+
+        const previousAuditState = Boolean(global.responsibilityMembershipAuditInProgress);
+        global.responsibilityMembershipAuditInProgress = true;
+        const savedNames = [];
+        const updatedGuildIds = new Set();
+        try {
+            for (const name of result.changedNames) {
+                const saved = await dbManager.updateResponsibility(name, result.responsibilities[name]);
+                if (!saved) {
+                    console.error(`[RESP-MEMBERS] تعذر حفظ نتيجة التحقق للمسؤولية «${name}».`);
+                    continue;
+                }
+                savedNames.push(name);
+                for (const guildId of result.relevantGuildIdsByResponsibility[name] || []) {
+                    updatedGuildIds.add(String(guildId));
+                }
+            }
+        } finally {
+            global.responsibilityMembershipAuditInProgress = previousAuditState;
+        }
+
+        if (savedNames.length) {
+            global.responsibilities = await dbManager.getResponsibilities();
+            console.log(`[RESP-MEMBERS] ${reason}: تم تنظيف ${savedNames.length} مسؤولية من أعضاء مغادرين/معرّفات غير صالحة.`);
+            for (const guildId of updatedGuildIds) {
+                await updateResponsibilitiesEmbedForGuild(guildId);
+            }
+            return true;
+        }
+        return false;
+    } catch (error) {
+        console.error(`[RESP-MEMBERS] فشل فحص العضوية (${reason}):`, error?.message || error);
+        return false;
+    } finally {
+        global.responsibilityMembershipAuditRunning = false;
+    }
+}
+
 async function removeInactiveResponsiblesForGuild(guild, now = Date.now()) {
     if (!guild) return false;
     const guildId = guild.id;
@@ -825,6 +882,8 @@ async function removeInactiveResponsiblesForGuild(guild, now = Date.now()) {
         const removedFrom = [];
         for (const [respName, respData] of Object.entries(responsibilities)) {
             if (!guildResponsibilityNames.has(respName)) continue;
+            const linkedGuilds = getLinkedGuildsForResponsibility(respData, client);
+            if (linkedGuilds.length !== 1 || linkedGuilds[0].id !== guildId) continue;
             if (!Array.isArray(respData?.responsibles) || !respData.responsibles.map(String).includes(String(userId))) continue;
             respData.responsibles = respData.responsibles.filter((id) => String(id) !== String(userId));
             removedFrom.push(respName);
@@ -864,6 +923,8 @@ async function removeMemberFromResponsibilityAssignmentsOnLeave(member) {
     );
     for (const [name, config] of Object.entries(responsibilities)) {
         if (!guildResponsibilityNames.has(name)) continue;
+        const linkedGuilds = getLinkedGuildsForResponsibility(config, client);
+        if (linkedGuilds.length !== 1 || linkedGuilds[0].id !== guildId) continue;
         if (!Array.isArray(config?.responsibles)) continue;
         const next = config.responsibles.map(String).filter(id => id !== userId);
         if (next.length !== config.responsibles.length) {
@@ -2109,11 +2170,11 @@ function scheduleResponsibilityRoleSync(client, reason = 'responsibility update'
 }
 
 client.on('responsibilityUpdate', () => {
-    if (global.responsibilityRecoveryInProgress) return;
+    if (global.responsibilityRecoveryInProgress || global.responsibilityMembershipAuditInProgress) return;
     scheduleResponsibilityRoleSync(client);
 });
 client.on('guildCreate', () => scheduleResponsibilityRoleSync(client, 'new guild'));
-// لا يوجد تدقيق عضوية شامل أو دوري عبر السيرفرات؛ التحديثات المرتبطة فقط هي التي تحرك المزامنة.
+// التحقق الدوري يقتصر على السيرفرات التي تحتوي فعلًا على رولات المسؤوليات المرتبطة.
 global.waitForResponsibilityRoleSyncIdle = async () => {
     while (responsibilityRoleSyncRunning) {
         await new Promise(resolve => setTimeout(resolve, 100));
@@ -2231,6 +2292,7 @@ client.once(Events.ClientReady, async () => {
     } catch (recoveryError) {
       console.error('[RESP-RECOVERY] فشلت الاستعادة؛ بقيت العلامة المعلقة لإعادة المحاولة:', recoveryError?.message || recoveryError);
     }
+    await reconcileResponsibilityMembership(client, 'startup');
     if (dbReady) {
       try { await client.commands.get('mention')?.initialize?.(client); }
       catch (error) { console.error('[Mention] Persistent storage/bootstrap failed; enforcement stays disabled:', error?.message || error); }
@@ -2663,6 +2725,7 @@ client.once(Events.ClientReady, async () => {
     if (responsibilityRefreshRunning) return;
     responsibilityRefreshRunning = true;
     try {
+      await reconcileResponsibilityMembership(client, '30m-check');
       await ensureRespMessageFreshness(client, '30m-check');
     } finally {
       responsibilityRefreshRunning = false;
