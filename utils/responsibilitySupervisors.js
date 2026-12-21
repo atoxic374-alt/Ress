@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getDataDir } = require('./storagePaths');
+const { reconcileResponsiblesWithGuild } = require('./responsibilityMembers');
 
 const supervisorsPath = path.join(getDataDir(), 'responsibilitySupervisors.json');
 
@@ -55,6 +56,38 @@ function setSupervisors(guildId, responsibilityName, updates = {}) {
   return { userIds, roleIds };
 }
 
+async function reconcileSupervisorsWithGuild(guild, responsibilityName) {
+  if (!guild?.id || !responsibilityName) {
+    return { userIds: [], roleIds: [], removedIds: [], changed: false };
+  }
+
+  const store = readStore();
+  const data = getGuildData(guild.id, store);
+  const existing = data.responsibilities[responsibilityName] || {};
+  const inputUserIds = Array.isArray(existing.userIds) ? existing.userIds : [];
+  const result = await reconcileResponsiblesWithGuild(guild, inputUserIds);
+  const roleIds = normalizeIds(existing.roleIds);
+  const roleIdsChanged = Array.isArray(existing.roleIds)
+    && JSON.stringify(existing.roleIds) !== JSON.stringify(roleIds);
+  const changed = result.changed || roleIdsChanged;
+
+  if (changed) {
+    if (result.activeIds.length || roleIds.length) {
+      data.responsibilities[responsibilityName] = { userIds: result.activeIds, roleIds };
+    } else {
+      delete data.responsibilities[responsibilityName];
+    }
+    writeStore(store);
+  }
+
+  return {
+    userIds: result.activeIds,
+    roleIds,
+    removedIds: result.removedIds,
+    changed
+  };
+}
+
 function removeUserFromAllSupervisors(guildId, userId) {
   const store = readStore();
   const data = store.guilds?.[guildId];
@@ -102,6 +135,7 @@ module.exports = {
   supervisorsPath,
   getSupervisors,
   setSupervisors,
+  reconcileSupervisorsWithGuild,
   removeUserFromAllSupervisors,
   clearGuildSupervisors,
   isSupervisorForResponsibility,

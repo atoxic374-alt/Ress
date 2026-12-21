@@ -14,6 +14,7 @@ require('./utils/cairoFont').ensureCairoFontsRegistered();
 const { logEvent } = require('./utils/logs_system.js');
 const { createStructuredContainer, componentsV2Payload, colorToNumber } = require('./utils/structuredContainer.js');
 const { normalizeDiscordId, normalizeMentionableIds, userMention } = require('./utils/mentions.js');
+const { reconcileResponsiblesWithGuild } = require('./utils/responsibilityMembers.js');
 // تعريف downManager في المستوى العلوي للوصول عبر جميع معالجات الأحداث
 const downManager = require('./utils/downManager');
 const warnManager = require('./utils/warnManager');
@@ -186,7 +187,11 @@ const problemCommand = require('./commands/problem.js');
 const { getDataDir, getBotConfigPath, writeBotConfigFile } = require('./utils/storagePaths');
 const shortcutStateStore = require('./utils/responsibilityShortcutStore.js');
 const shortcutStore = shortcutStateStore.loadShortcutStore();
-const { isSupervisorForResponsibility, removeUserFromAllSupervisors } = require('./utils/responsibilitySupervisors');
+const {
+    isSupervisorForResponsibility,
+    removeUserFromAllSupervisors,
+    reconcileSupervisorsWithGuild
+} = require('./utils/responsibilitySupervisors');
 const {
     responsibilitiesPath,
     getResponsibilitiesSnapshot,
@@ -878,6 +883,59 @@ const { dbManager } = require('./utils/database.js');
 const ticketState = require('./commands/ticket.js');
 let points = ticketState.loadPoints();
 global.responsibilities = {};
+
+async function syncResponsibilityMembersForGuild(guild, responsibilityNames) {
+    if (!guild?.id || !global.responsibilities || typeof global.responsibilities !== 'object') return [];
+    const names = Array.isArray(responsibilityNames)
+        ? [...new Set(responsibilityNames.map(String))]
+        : Object.keys(global.responsibilities);
+    const changedNames = new Set();
+    let responsibilitiesChanged = false;
+
+    for (const name of names) {
+        const responsibility = global.responsibilities[name];
+        if (responsibility && Array.isArray(responsibility.responsibles)) {
+            const result = await reconcileResponsiblesWithGuild(guild, responsibility.responsibles);
+            if (result.changed) {
+                const updated = { ...responsibility, responsibles: result.activeIds };
+                global.responsibilities[name] = updated;
+                responsibilitiesChanged = true;
+                changedNames.add(name);
+                if (dbManager.isInitialized) {
+                    try {
+                        await dbManager.updateResponsibility(name, updated);
+                    } catch (error) {
+                        console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات:`, error?.message || error);
+                    }
+                }
+                if (result.removedIds.length) {
+                    console.log(`🧹 تمت مزامنة مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${result.removedIds.join(', ')}`);
+                }
+            }
+        }
+
+        try {
+            const supervisorResult = await reconcileSupervisorsWithGuild(guild, name);
+            if (supervisorResult.changed) {
+                changedNames.add(name);
+                if (supervisorResult.removedIds.length) {
+                    console.log(`🧹 تمت مزامنة مشرفي مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${supervisorResult.removedIds.join(', ')}`);
+                }
+            }
+        } catch (error) {
+            console.error(`تعذر مزامنة مشرفي مسؤولية ${name} مع السيرفر:`, error?.message || error);
+        }
+    }
+
+    if (responsibilitiesChanged && !writeJSONFile(DATA_FILES.responsibilities, global.responsibilities)) {
+        console.error('تعذر حفظ القائمة المنقحة للمسؤولين إلى ملف JSON.');
+    }
+    if (changedNames.size) {
+        await updateResponsibilitiesEmbedForGuild(guild.id);
+        client.emit('responsibilityUpdate');
+    }
+    return [...changedNames];
+}
 
 
 async function safeInitializeMainDatabase(scope = 'startup', timeoutMs = Number(process.env.DB_INIT_TIMEOUT_MS || 15000)) {
@@ -3316,11 +3374,10 @@ client.on('messageCreate', async message => {
     
     // إذا وجدنا مسؤولية مطابقة
     if (matchedResponsibility) {
-      const resp = responsibilities[matchedResponsibility];
-      const responsibles = resp.responsibles || [];
+      let resp = global.responsibilities?.[matchedResponsibility] || responsibilities[matchedResponsibility];
       
       // التحقق من صلاحية الأدمن إذا كان الاختصار للأدمن فقط
-      if (resp.mentAdminOnly) {
+      if (resp?.mentAdminOnly) {
         const adminRoles = loadAdminRoles().map(String);
         let member = message.member;
         let hasAdminRole = member && member.roles.cache.some(role => adminRoles.includes(String(role.id)));
@@ -3337,6 +3394,12 @@ client.on('messageCreate', async message => {
           return;
         }
       }
+
+      await syncResponsibilityMembersForGuild(message.guild, [matchedResponsibility]);
+      resp = global.responsibilities?.[matchedResponsibility] || resp;
+      const responsibles = [...new Set((Array.isArray(resp?.responsibles) ? resp.responsibles : [])
+        .map(normalizeDiscordId)
+        .filter(Boolean))];
       
       if (responsibles.length === 0) {
         const noRespEmbed = colorManager.createEmbed()
@@ -3417,7 +3480,8 @@ client.on('messageCreate', async message => {
         const textMessage = `- **مسؤولين ال${matchedResponsibility}**\n\n${numberedMentions}`;
         const sentMessage = await message.channel.send({
           content: textMessage,
-          components: [row]
+          components: [row],
+          allowedMentions: { users: responsibles, repliedUser: false }
         });
         const requestData = {
           requestToken,
@@ -5931,7 +5995,8 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(supervisorCooldownLeft / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: 64 }).catch(() => {});
         return;
       }
-      const { getSupervisors } = require('./utils/responsibilitySupervisors.js');
+      const { getSupervisors, reconcileSupervisorsWithGuild } = require('./utils/responsibilitySupervisors.js');
+      await reconcileSupervisorsWithGuild(interaction.guild, callData.responsibilityName);
       const supervisorData = getSupervisors(callData.guildId, callData.responsibilityName);
       const supervisorMentions = [
         ...supervisorData.userIds.map(id => `<@${id}>`),

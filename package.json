@@ -12,7 +12,8 @@
     "test:rooms": "node test-rooms-activity.js",
     "test:responsibility-roles": "node test-responsibility-role-reconciler.js",
     "test:ticket-panel-delivery": "node test-ticket-panel-delivery.js && node test-ticket-online.js",
-    "test:down-menu": "node test-down-menu.js"
+    "test:down-menu": "node test-down-menu.js",
+    "test:responsibility-members": "node test-responsibility-members.js"
   },
   "dependencies": {
     "@discordjs/voice": "^0.18.0",
