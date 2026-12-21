@@ -40,7 +40,8 @@ const shortcutCallLocks = new Set();
 const shortcutUsageLocks = new Set();
 const shortcutRequestLocks = new Set();
 const shortcutActionLocks = new Set();
-const shortcutBypassKeys = new Set();
+const shortcutRetryClaims = new Map();
+const SHORTCUT_RETRY_FLAG = Symbol('shortcutRetry');
 const memberRefreshAttemptAt = new Map();
 const memberRefreshWaiters = [];
 const shortcutCooldownReactionAt = new Map();
@@ -1118,6 +1119,23 @@ function findActiveShortcutRequest(guildId, responsibilityName, now = Date.now()
     }
     return null;
 }
+function buildDisabledShortcutRetryComponents(message) {
+    const disableButtons = (component) => {
+        if (!component || typeof component !== 'object') return;
+        if (component.type === ComponentType.Button) component.disabled = true;
+        for (const value of Object.values(component)) {
+            if (Array.isArray(value)) value.forEach(disableButtons);
+            else if (value && typeof value === 'object') disableButtons(value);
+        }
+    };
+    return (message?.components || []).map(component => {
+        const componentData = typeof component?.toJSON === 'function'
+            ? component.toJSON()
+            : JSON.parse(JSON.stringify(component));
+        disableButtons(componentData);
+        return componentData;
+    });
+}
 function startShortcutRequestCollector(sentMessage, requestToken) {
     const collector = sentMessage.createMessageComponentCollector({
         componentType: ComponentType.Button,
@@ -2105,6 +2123,10 @@ client.once(Events.ClientReady, async () => {
 
     const dbReady = await safeInitializeMainDatabase('client-ready', 10000);
     global.responsibilities = dbReady ? await dbManager.getResponsibilities() : readJSONFile(DATA_FILES.responsibilities, {});
+    if (dbReady) {
+      try { await client.commands.get('mention')?.initialize?.(client); }
+      catch (error) { console.error('[Mention] Persistent storage/bootstrap failed; enforcement stays disabled:', error?.message || error); }
+    }
     
     // تشغيل المزامنة فور الجاهزية
     await syncAllResponsibilityRoles(client);
@@ -2904,6 +2926,10 @@ loadPairingStatus();
 
 client.on('messageCreate', async message => {
   if (message.author.bot) return;
+  if (message.guild && message.mentions?.everyone) {
+    const mentionCommand = client.commands.get('mention');
+    if (mentionCommand?.handleMassMention) void mentionCommand.handleMassMention(message, client).catch(error => console.error('[Mention] messageCreate dispatch failed:', error));
+  }
 
   // Dispatch group text commands before any other message workflow can consume them.
   // This covers prefixless Arabic commands (منع، تحكم، قربي) and setup aliases.
@@ -3325,7 +3351,7 @@ client.on('messageCreate', async message => {
       const timestamp = Date.now();
       
       const usageKey = getShortcutUsageKey(message.guild.id, message.author.id, matchedResponsibility);
-      const bypassShortcutCooldown = shortcutBypassKeys.delete(usageKey);
+      const bypassShortcutCooldown = Boolean(message[SHORTCUT_RETRY_FLAG]);
       const usageCooldownLeft = bypassShortcutCooldown ? 0 : getShortcutUsageCooldown(message.guild.id, message.author.id, matchedResponsibility);
       if ((!bypassShortcutCooldown && usageCooldownLeft > 0) || shortcutUsageLocks.has(usageKey)) {
         if (shouldReactToShortcutCooldown(message.guild.id, message.author.id, matchedResponsibility)) {
@@ -3552,6 +3578,12 @@ client.on('messageCreate', async message => {
       await command.execute(message, args, { responsibilities, points, scheduleSave, BOT_OWNERS, BOT_OWNER_ROLES, client, colorManager });
       return;
     }
+    // تصفيه يدير صلاحياته داخليًا (التفاعلي/الإداري/col)، فلا تمنعه
+    // بوابة أوامر الإدارة العامة قبل وصوله إلى فحص السماح الخاص به.
+    if (commandName === 'تصفيه') {
+      await command.execute(message, args, { responsibilities, points, scheduleSave, BOT_OWNERS, BOT_OWNER_ROLES, client, colorManager });
+      return;
+    }
 
     // Commands for everyone (help, tops, تفاعلي, ستريكي, profile, myprofile, داوني)
     if (commandName === 'رولي' || commandName === 'tops' || commandName === 'توب' || commandName === 'تفاعلي' || commandName === 'تواجدي' || commandName === 'انهاء' || commandName === 'user' || commandName === 'ستريكي' || commandName === 'profile' || commandName === 'id' || commandName === 'مشاكلي' || commandName === 'myprofile' || commandName === 'داوني' || commandName === 'داوناتي' || commandName === 'داونات' || commandName === 'مسؤولياتي') {
@@ -3627,6 +3659,13 @@ client.on('messageCreate', async message => {
   }
 });
 
+// رصد تعديل الرسائل التي أضيف إليها @here/@everyone بعد إرسالها.
+client.on('messageUpdate', (oldMessage, newMessage) => {
+  if (!newMessage?.guild || !newMessage?.mentions?.everyone || oldMessage?.mentions?.everyone) return;
+  const mentionCommand = client.commands.get('mention');
+  if (mentionCommand?.handleMessageUpdate) void mentionCommand.handleMessageUpdate(oldMessage, newMessage, client).catch(error => console.error('[Mention] messageUpdate dispatch failed:', error));
+});
+
 // معالج حذف الرسائل - لنظام Streak
 client.on('messageDelete', async message => {
   try {
@@ -3663,6 +3702,10 @@ client.on('guildMemberUpdate', async (oldMember, newMember) => {
         const newRoles = newMember.roles.cache;
         const addedRoles = newRoles.filter(role => !oldRoles.has(role.id));
         const removedRoles = oldRoles.filter(role => !newRoles.has(role.id));
+        if (addedRoles.size > 0) {
+            const mentionCommand = client.commands.get('mention');
+            if (mentionCommand?.handleMemberRoleUpdate) void mentionCommand.handleMemberRoleUpdate(oldMember, newMember, client).catch(error => console.error('[Mention] guildMemberUpdate dispatch failed:', error));
+        }
         if (addedRoles.size > 0 || removedRoles.size > 0) {
             try {
                 const bonusCommand = client.commands.get('bonus');
@@ -4484,6 +4527,8 @@ client.on('guildMemberRemove', async (member) => {
 // نظام حماية عند العودة - إعادة تطبيق الداون والترقيات ورولات المسؤوليات
 client.on('guildMemberAdd', async (member) => {
     try {
+        const mentionCommand = client.commands.get('mention');
+        if (mentionCommand?.handleMemberJoin) void mentionCommand.handleMemberJoin(member, client).catch(error => console.error('[Mention] guildMemberAdd dispatch failed:', error));
         console.log(`📥 عضو انضم للسيرفر: ${member.displayName} (${member.id})`);
         try {
             const bonusCommand = client.commands.get('bonus');
@@ -4788,6 +4833,72 @@ client.on('interactionCreate', async (interaction) => {
   try {
     // تعريف customId في البداية
     const customId = interaction?.customId || '';
+
+    // عالج زر retry أولًا كي يُقر Discord التفاعل قبل تشغيل أي معالجات عامة بطيئة.
+    if (interaction.isButton?.() && customId.startsWith('shortcut_retry_')) {
+      const retryId = customId.slice('shortcut_retry_'.length);
+      const match = retryId.match(/^([a-f0-9]+)(?:_(\d+))?$/i);
+      if (!match) {
+        await interaction.reply({ content: '**انتهت صلاحية هذا الزر. يرجى استخدام الاختصار مرة أخرى.**', flags: 64 }).catch(() => {});
+        return;
+      }
+      const [, requestToken, retryOwnerId] = match;
+      const requestData = client.shortcutRequests?.get(requestToken);
+      const allowedUserId = retryOwnerId || requestData?.requesterId;
+      if (!requestData || String(interaction.user.id) !== String(allowedUserId)) {
+        await interaction.reply({ content: '**هذا الزر مخصص فقط للشخص الذي استخدم الاختصار.**', flags: 64 }).catch(() => {});
+        return;
+      }
+
+      const responsibility = (global.responsibilities || {})[requestData.responsibilityName];
+      const prefix = String(responsibility?.mentPrefix || '-');
+      const shortcut = String(responsibility?.mentShortcut || '').trim();
+      if (!shortcut) {
+        await interaction.reply({ content: '**اختصار هذه المسؤولية غير مضبوط حاليًا.**', flags: 64 }).catch(() => {});
+        return;
+      }
+
+      // كل زر/طلب مصدره صالح مرة واحدة فقط؛ يمنع النقر المزدوج من إعادة منشن المسؤولين.
+      const retryClaimKey = `${requestToken}:${interaction.user.id}`;
+      if (shortcutRetryClaims.has(retryClaimKey)) {
+        await interaction.reply({ content: '**تم استخدام زر إعادة المحاولة لهذا الطلب بالفعل.**', flags: 64 }).catch(() => {});
+        return;
+      }
+      shortcutRetryClaims.set(retryClaimKey, Date.now());
+      while (shortcutRetryClaims.size > MAX_SHORTCUT_REQUESTS) {
+        shortcutRetryClaims.delete(shortcutRetryClaims.keys().next().value);
+      }
+
+      try {
+        await interaction.deferUpdate();
+      } catch (error) {
+        shortcutRetryClaims.delete(retryClaimKey);
+        console.error('تعذر الإقرار المبكر بزر إعادة الاختصار:', error.message);
+        return;
+      }
+
+      const disabledRows = buildDisabledShortcutRetryComponents(interaction.message);
+      if (disabledRows.length) {
+        await interaction.message.edit({ components: disabledRows }).catch(error => {
+          console.error('تعذر تعطيل زر إعادة الاختصار بعد استخدامه:', error.message);
+        });
+      }
+
+      const syntheticMessage = {
+        id: `shortcut-retry-${Date.now()}-${interaction.user.id}`,
+        guild: interaction.guild,
+        channel: interaction.channel,
+        author: interaction.user,
+        member: interaction.member,
+        content: `${prefix}${shortcut}`,
+        reference: null,
+        mentions: { users: new Map(), everyone: false, repliedUser: null },
+        react: async () => syntheticMessage,
+        [SHORTCUT_RETRY_FLAG]: true
+      };
+      void client.emit('messageCreate', syntheticMessage);
+      return;
+    }
 
     // أزرار التقديم حساسة لمهلة Discord؛ عالجها قبل المعالجات العامة
     // التي قد تنفذ فحوصًا إضافية وتؤخر deferReply.
@@ -5726,51 +5837,6 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
 
     if (interaction.isButton() && interaction.customId.startsWith('shortcut_supervisor_call_')) {
       await interaction.reply({ content: '**تم دمج استدعاء المشرفين داخل زر Call الجديد؛ استخدم الاختصار مرة أخرى.**', flags: 64 }).catch(() => {});
-      return;
-    }
-
-    // زر إعادة الاختصار الموجود في رسالة "يوجد مشكلة بالفعل مفتوحه".
-    // يسمح فقط لمستلم التنبيه بفتح طلبه الجديد؛ أما الأزرار القديمة فتظل
-    // مرتبطة بصاحب الطلب الموجود في بياناتها.
-    if (interaction.isButton() && interaction.customId.startsWith('shortcut_retry_')) {
-      const retryId = interaction.customId.slice('shortcut_retry_'.length);
-      const match = retryId.match(/^([a-f0-9]+)(?:_(\d+))?$/i);
-      if (!match) {
-        await interaction.reply({ content: '**انتهت صلاحية هذا الزر. يرجى استخدام الاختصار مرة أخرى.**', flags: 64 }).catch(() => {});
-        return;
-      }
-      const [, requestToken, retryOwnerId] = match;
-      const requestData = client.shortcutRequests?.get(requestToken);
-      const allowedUserId = retryOwnerId || requestData?.requesterId;
-      if (!requestData || String(interaction.user.id) !== String(allowedUserId)) {
-        await interaction.reply({ content: '**هذا الزر مخصص فقط للشخص الذي استخدم الاختصار.**', flags: 64 }).catch(() => {});
-        return;
-      }
-      const responsibility = (global.responsibilities || {})[requestData.responsibilityName];
-      const prefix = String(responsibility?.mentPrefix || '-');
-      const shortcut = String(responsibility?.mentShortcut || '').trim();
-      if (!shortcut) {
-        await interaction.reply({ content: '**اختصار هذه المسؤولية غير مضبوط حاليًا.**', flags: 64 }).catch(() => {});
-        return;
-      }
-      const disabledRows = interaction.message.components.map(row => new ActionRowBuilder().addComponents(
-        row.components.map(component => ButtonBuilder.from(component).setDisabled(true))
-      ));
-      await interaction.update({ components: disabledRows }).catch(() => {});
-      const usageKey = getShortcutUsageKey(interaction.guild.id, interaction.user.id, requestData.responsibilityName);
-      shortcutBypassKeys.add(usageKey);
-      const syntheticMessage = {
-        id: `shortcut-retry-${Date.now()}-${interaction.user.id}`,
-        guild: interaction.guild,
-        channel: interaction.channel,
-        author: interaction.user,
-        member: interaction.member,
-        content: `${prefix}${shortcut}`,
-        reference: null,
-        mentions: { users: new Map(), everyone: false, repliedUser: null },
-        react: async () => syntheticMessage
-      };
-      void client.emit('messageCreate', syntheticMessage);
       return;
     }
 
