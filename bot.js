@@ -14,7 +14,6 @@ require('./utils/cairoFont').ensureCairoFontsRegistered();
 const { logEvent } = require('./utils/logs_system.js');
 const { createStructuredContainer, componentsV2Payload, colorToNumber } = require('./utils/structuredContainer.js');
 const { normalizeDiscordId, normalizeMentionableIds, userMention } = require('./utils/mentions.js');
-const { reconcileResponsiblesWithGuild } = require('./utils/responsibilityMembers.js');
 // تعريف downManager في المستوى العلوي للوصول عبر جميع معالجات الأحداث
 const downManager = require('./utils/downManager');
 const warnManager = require('./utils/warnManager');
@@ -189,8 +188,7 @@ const shortcutStateStore = require('./utils/responsibilityShortcutStore.js');
 const shortcutStore = shortcutStateStore.loadShortcutStore();
 const {
     isSupervisorForResponsibility,
-    removeUserFromAllSupervisors,
-    reconcileSupervisorsWithGuild
+    removeUserFromAllSupervisors
 } = require('./utils/responsibilitySupervisors');
 const {
     responsibilitiesPath,
@@ -883,88 +881,6 @@ const { dbManager } = require('./utils/database.js');
 const ticketState = require('./commands/ticket.js');
 let points = ticketState.loadPoints();
 global.responsibilities = {};
-
-async function syncResponsibilityMembersForGuild(guild, responsibilityNames) {
-    if (!guild?.id || !global.responsibilities || typeof global.responsibilities !== 'object') return [];
-    const names = Array.isArray(responsibilityNames)
-        ? [...new Set(responsibilityNames.map(String))]
-        : Object.keys(global.responsibilities);
-    const changedNames = new Set();
-    let responsibilitiesChanged = false;
-
-    for (const name of names) {
-        const responsibility = global.responsibilities[name];
-        const responsibilityCheck = responsibility && Array.isArray(responsibility.responsibles)
-            ? reconcileResponsiblesWithGuild(guild, responsibility.responsibles)
-            : Promise.resolve(null);
-        const supervisorCheck = reconcileSupervisorsWithGuild(guild, name).catch(error => {
-            console.error(`تعذر مزامنة مشرفي مسؤولية ${name} مع السيرفر:`, error?.message || error);
-            return null;
-        });
-        const [result, supervisorResult] = await Promise.all([responsibilityCheck, supervisorCheck]);
-
-        if (result?.changed) {
-            const updated = { ...responsibility, responsibles: result.activeIds };
-            global.responsibilities[name] = updated;
-            responsibilitiesChanged = true;
-            changedNames.add(name);
-            if (dbManager.isInitialized) {
-                try {
-                    const saved = await dbManager.updateResponsibility(name, updated);
-                    if (!saved) console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات.`);
-                } catch (error) {
-                    console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات:`, error?.message || error);
-                }
-            }
-            if (result.removedIds.length) {
-                console.log(`🧹 تمت مزامنة مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${result.removedIds.join(', ')}`);
-            }
-        }
-
-        if (supervisorResult?.changed) {
-            changedNames.add(name);
-            if (supervisorResult.removedIds.length) {
-                console.log(`🧹 تمت مزامنة مشرفي مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${supervisorResult.removedIds.join(', ')}`);
-            }
-        }
-    }
-
-    if (responsibilitiesChanged && !writeJSONFile(DATA_FILES.responsibilities, global.responsibilities)) {
-        console.error('تعذر حفظ القائمة المنقحة للمسؤولين إلى ملف JSON.');
-    }
-    if (changedNames.size) {
-        try {
-            await updateResponsibilitiesEmbedForGuild(guild.id);
-        } catch (error) {
-            console.error('تعذر تحديث لوحة المسؤوليات بعد مزامنة الأعضاء:', error?.message || error);
-        }
-        client.emit('responsibilityUpdate');
-    }
-    return [...changedNames];
-}
-
-let responsibilityMembershipAuditRunning = false;
-let responsibilityMembershipAuditInterval = null;
-
-async function auditResponsibilityMembership(reason = 'scheduled') {
-    if (responsibilityMembershipAuditRunning) return;
-    responsibilityMembershipAuditRunning = true;
-    try {
-        const guilds = [...client.guilds.cache.values()];
-        const results = await Promise.allSettled(
-            guilds.map(guild => syncResponsibilityMembersForGuild(guild))
-        );
-        for (const result of results) {
-            if (result.status === 'rejected') {
-                console.error(`[RESP-MEMBERS] تعذر تدقيق العضوية (${reason}):`, result.reason?.message || result.reason);
-            }
-        }
-        console.log(`[RESP-MEMBERS] اكتمل تدقيق عضوية المسؤولين والمشرفين (${reason}).`);
-    } finally {
-        responsibilityMembershipAuditRunning = false;
-    }
-}
-
 
 async function safeInitializeMainDatabase(scope = 'startup', timeoutMs = Number(process.env.DB_INIT_TIMEOUT_MS || 15000)) {
     if (dbManager.isInitialized) return true;
@@ -2218,19 +2134,6 @@ client.once(Events.ClientReady, async () => {
     await syncAllResponsibilityRoles(client);
     // تحديث رسالة المسؤوليات فور جاهزية البوت، ثم إعادة المحاولة بعد دقيقتين.
     await ensureRespMessageFreshness(client, 'startup');
-
-    // نظّف الأعضاء القدامى بالخلفية؛ الاختصارات لا تنتظر طلبات التحقق.
-    setImmediate(() => {
-      auditResponsibilityMembership('startup').catch(error =>
-        console.error('[RESP-MEMBERS] فشل تدقيق البداية:', error?.message || error));
-    });
-    if (!responsibilityMembershipAuditInterval) {
-      responsibilityMembershipAuditInterval = setInterval(() => {
-        auditResponsibilityMembership('periodic').catch(error =>
-          console.error('[RESP-MEMBERS] فشل التدقيق الدوري:', error?.message || error));
-      }, 6 * 60 * 60 * 1000);
-      responsibilityMembershipAuditInterval.unref?.();
-    }
 
     // فحص وتحديث رسالة المسؤوليات بعد بدء التشغيل بدقيقتين (إعادة محاولة آمنة)
     setTimeout(async () => {
