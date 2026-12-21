@@ -946,11 +946,19 @@ async function updateEmbedMessage(client, targetGuildId = null) {
                 if (!message && embedData.messageId && embedData.channelId) {
                     const channel = await client.channels.fetch(embedData.channelId).catch(() => null);
                     if (channel) {
-                        const messageChannel = embedData.threadId && channel.threads
-                            ? await channel.threads.fetch(embedData.threadId).catch(() => null)
-                            : channel;
-                        if (messageChannel) {
+                        let messageChannel = channel;
+                        if (embedData.threadId) {
+                            messageChannel = typeof channel.threads?.fetch === 'function'
+                                ? await channel.threads.fetch(embedData.threadId).catch(() => null)
+                                : null;
+                            if (!messageChannel) {
+                                messageChannel = await client.channels.fetch(embedData.threadId).catch(() => null);
+                            }
+                        }
+                        if (typeof messageChannel?.messages?.fetch === 'function') {
                             message = await messageChannel.messages.fetch(embedData.messageId).catch(() => null);
+                        } else {
+                            console.warn(`⚠️ مرجع روم/ثريد المسؤوليات قديم أو غير صالح في السيرفر ${guildId}؛ ستتم محاولة إعادة إنشاء الرسالة.`);
                         }
                     }
                 }
