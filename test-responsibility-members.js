@@ -10,6 +10,7 @@ async function main() {
   const calls = [];
   const guild = {
     members: {
+      cache: new Map([...active].map(id => [id, { id }])),
       fetch: async ({ user, force }) => {
         calls.push({ user, force });
         if (active.has(String(user))) return { id: String(user) };
@@ -49,11 +50,25 @@ async function main() {
     'not-an-id'
   ].sort());
   assert.equal(result.changed, true);
-  assert.equal(calls.length, 5, 'invalid and duplicate IDs are not fetched redundantly');
-  assert.ok(calls.every(call => call.force === true), 'membership checks bypass cache');
+  assert.equal(calls.length, 2, 'cached active users are not fetched, and duplicate IDs are not fetched redundantly');
+  assert.ok(calls.every(call => !active.has(String(call.user))), 'cached active users never trigger REST fetches');
 
+  let cachedFetchCalls = 0;
   const allActive = await reconcileResponsiblesWithGuild(
-    { members: { fetch: async ({ user }) => ({ id: user }) } },
+    {
+      members: {
+        cache: new Map([
+          ['100000000000000001', { id: '100000000000000001' }],
+          ['100000000000000002', { id: '100000000000000002' }],
+          ['100000000000000003', { id: '100000000000000003' }],
+          ['100000000000000004', { id: '100000000000000004' }]
+        ]),
+        fetch: async ({ user }) => {
+          cachedFetchCalls++;
+          return { id: user };
+        }
+      }
+    },
     [
       '100000000000000001',
       '100000000000000002',
@@ -68,6 +83,7 @@ async function main() {
     '100000000000000004'
   ], 'a four-person responsibility remains four mentions');
   assert.equal(allActive.changed, false);
+  assert.equal(cachedFetchCalls, 0, 'all cached current members avoid REST calls');
   console.log('responsibility member synchronization tests passed');
 }
 

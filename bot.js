@@ -894,36 +894,37 @@ async function syncResponsibilityMembersForGuild(guild, responsibilityNames) {
 
     for (const name of names) {
         const responsibility = global.responsibilities[name];
-        if (responsibility && Array.isArray(responsibility.responsibles)) {
-            const result = await reconcileResponsiblesWithGuild(guild, responsibility.responsibles);
-            if (result.changed) {
-                const updated = { ...responsibility, responsibles: result.activeIds };
-                global.responsibilities[name] = updated;
-                responsibilitiesChanged = true;
-                changedNames.add(name);
-                if (dbManager.isInitialized) {
-                    try {
-                        await dbManager.updateResponsibility(name, updated);
-                    } catch (error) {
-                        console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات:`, error?.message || error);
-                    }
-                }
-                if (result.removedIds.length) {
-                    console.log(`🧹 تمت مزامنة مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${result.removedIds.join(', ')}`);
-                }
+        const responsibilityCheck = responsibility && Array.isArray(responsibility.responsibles)
+            ? reconcileResponsiblesWithGuild(guild, responsibility.responsibles)
+            : Promise.resolve(null);
+        const supervisorCheck = reconcileSupervisorsWithGuild(guild, name).catch(error => {
+            console.error(`تعذر مزامنة مشرفي مسؤولية ${name} مع السيرفر:`, error?.message || error);
+            return null;
+        });
+        const [result, supervisorResult] = await Promise.all([responsibilityCheck, supervisorCheck]);
+
+        if (result?.changed) {
+            const updated = { ...responsibility, responsibles: result.activeIds };
+            global.responsibilities[name] = updated;
+            responsibilitiesChanged = true;
+            changedNames.add(name);
+            if (dbManager.isInitialized) {
+                Promise.resolve(dbManager.updateResponsibility(name, updated))
+                    .then(saved => {
+                        if (saved === false) console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات.`);
+                    })
+                    .catch(error => console.error(`تعذر حفظ المسؤولين الحاليين لمسؤولية ${name} في قاعدة البيانات:`, error?.message || error));
+            }
+            if (result.removedIds.length) {
+                console.log(`🧹 تمت مزامنة مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${result.removedIds.join(', ')}`);
             }
         }
 
-        try {
-            const supervisorResult = await reconcileSupervisorsWithGuild(guild, name);
-            if (supervisorResult.changed) {
-                changedNames.add(name);
-                if (supervisorResult.removedIds.length) {
-                    console.log(`🧹 تمت مزامنة مشرفي مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${supervisorResult.removedIds.join(', ')}`);
-                }
+        if (supervisorResult?.changed) {
+            changedNames.add(name);
+            if (supervisorResult.removedIds.length) {
+                console.log(`🧹 تمت مزامنة مشرفي مسؤولية ${name} مع السيرفر ${guild.id}؛ أُزيلت معرفات غير صالحة/خارج السيرفر: ${supervisorResult.removedIds.join(', ')}`);
             }
-        } catch (error) {
-            console.error(`تعذر مزامنة مشرفي مسؤولية ${name} مع السيرفر:`, error?.message || error);
         }
     }
 
@@ -931,7 +932,8 @@ async function syncResponsibilityMembersForGuild(guild, responsibilityNames) {
         console.error('تعذر حفظ القائمة المنقحة للمسؤولين إلى ملف JSON.');
     }
     if (changedNames.size) {
-        await updateResponsibilitiesEmbedForGuild(guild.id);
+        updateResponsibilitiesEmbedForGuild(guild.id).catch(error =>
+            console.error('تعذر تحديث لوحة المسؤوليات بعد مزامنة الأعضاء:', error?.message || error));
         client.emit('responsibilityUpdate');
     }
     return [...changedNames];

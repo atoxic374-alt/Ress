@@ -21,8 +21,9 @@ async function reconcileResponsiblesWithGuild(guild, responsibles, { concurrency
   const workers = Array.from({ length: workerCount }, async () => {
     while (queue.length) {
       const userId = queue.shift();
+      if (guild.members?.cache?.has(userId)) continue;
       try {
-        await guild.members.fetch({ user: userId, force: true });
+        await guild.members.fetch({ user: userId });
       } catch (error) {
         if (isConfirmedNotGuildMember(error)) departed.add(userId);
         else console.warn(`[responsibilities] member verification failed; preserving ${userId}:`, error?.message || error);
