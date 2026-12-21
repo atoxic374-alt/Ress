@@ -614,6 +614,14 @@ async function handleInteraction(interaction, { client, BOT_OWNERS = [] }) {
             if (!role || role.id === interaction.guild.id || !botMember?.permissions.has('ManageRoles') || role.position >= botMember.roles.highest.position) {
                 return interaction.reply({ content: 'لا يمكن للبوت إدارة هذه الرتبة. اختر رتبة أدنى من أعلى رتبة للبوت وتأكد من صلاحية Manage Roles.', flags: MessageFlags.Ephemeral });
             }
+            if (!role.permissions.has(PermissionsBitField.Flags.MentionEveryone)) {
+                try {
+                    await role.setPermissions(role.permissions.bitfield | PermissionsBitField.Flags.MentionEveryone, 'Mention System: enable mass mentions on configured sanction role');
+                } catch (error) {
+                    console.error(`[Mention] Could not enable Mention Everyone on sanction role ${role.id}:`, error.message);
+                    return interaction.reply({ content: 'تعذر منح صلاحية Mention Everyone لهذه الرتبة. تحقق من صلاحية Manage Roles وترتيب الرتب.', flags: MessageFlags.Ephemeral });
+                }
+            }
             settings.sanctionRoleId = selectedRoleId;
             saveGuildSettings(interaction.guild.id, settings);
             return safeUpdatePanel(interaction, client);
@@ -635,7 +643,7 @@ async function handleInteraction(interaction, { client, BOT_OWNERS = [] }) {
     if (action === 'reset_mention') {
         if (!settings.sanctionRoleId) return interaction.reply({ content: 'حدد Sanction Role أولًا؛ سيُستثنى هذا الرول من إزالة صلاحية Mention Everyone.', flags: MessageFlags.Ephemeral });
         return interaction.reply({
-            content: `تأكيد التغيير: سيزيل البوت صلاحية Mention Everyone من كل الرتب القابلة للتعديل، وسيُبقيها فقط على الرول المحدد ${roleLine(interaction.guild, settings.sanctionRoleId)}. لن تتغير بقية الصلاحيات. الرتب المُدارة من تكاملات Discord قد لا يمكن تعديلها.`,
+            content: `تأكيد التغيير: سيزيل البوت صلاحية Mention Everyone من كل الرتب القابلة للتعديل، ويضمن منحها للرول المحدد ${roleLine(interaction.guild, settings.sanctionRoleId)}. لن تتغير بقية الصلاحيات. الرتب المُدارة أو الأعلى من رتبة البوت قد لا يمكن تعديلها.`,
             components: [new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId(`${PREFIX}reset_mention_confirm`).setLabel('Confirm Reset').setStyle(ButtonStyle.Danger),
                 new ButtonBuilder().setCustomId(`${PREFIX}reset_mention_cancel`).setLabel('Cancel').setStyle(ButtonStyle.Secondary)
@@ -649,6 +657,27 @@ async function handleInteraction(interaction, { client, BOT_OWNERS = [] }) {
         if (!botMember?.permissions.has('ManageRoles')) return interaction.update({ content: 'تعذر التغيير؛ البوت يحتاج صلاحية Manage Roles.', components: [] });
         await interaction.deferUpdate();
         let changed = 0, skipped = 0, failed = 0;
+        let sanctionStatus = 'صلاحية المنشن موجودة مسبقًا.';
+        const sanctionRole = interaction.guild.roles.cache.get(settings.sanctionRoleId);
+        if (!sanctionRole) {
+            failed++;
+            sanctionStatus = 'تعذر العثور على رتبة العقوبة.';
+        } else if (!sanctionRole.permissions.has(PermissionsBitField.Flags.MentionEveryone)) {
+            if (sanctionRole.managed || sanctionRole.position >= botMember.roles.highest.position) {
+                skipped++;
+                sanctionStatus = 'تعذر منح الصلاحية لرتبة العقوبة بسبب إدارتها أو ترتيبها.';
+            } else {
+                try {
+                    await sanctionRole.setPermissions(sanctionRole.permissions.bitfield | PermissionsBitField.Flags.MentionEveryone, 'Mention System Reset: enable Mention Everyone on configured sanction role');
+                    changed++;
+                    sanctionStatus = 'تم منح صلاحية المنشن لرتبة العقوبة.';
+                } catch (error) {
+                    failed++;
+                    sanctionStatus = 'فشل منح صلاحية المنشن لرتبة العقوبة.';
+                    console.error(`[Mention] Could not enable Mention Everyone on sanction role ${sanctionRole.id}:`, error.message);
+                }
+            }
+        }
         const targets = [...interaction.guild.roles.cache.values()].filter(role => role.id !== settings.sanctionRoleId && !role.managed && role.permissions.has(PermissionsBitField.Flags.MentionEveryone));
         for (let i = 0; i < targets.length; i += 3) {
             const results = await Promise.allSettled(targets.slice(i, i + 3).map(async role => {
@@ -659,7 +688,7 @@ async function handleInteraction(interaction, { client, BOT_OWNERS = [] }) {
             }));
             failed += results.filter(result => result.status === 'rejected').length;
         }
-        return interaction.editReply({ content: `اكتمل Reset mention. أزيلت الصلاحية من ${changed} رتبة. تم تجاوز ${skipped} رتبة بسبب ترتيبها، وفشل تعديل ${failed} رتبة (غالبًا رتب مُدارة). بقيت الصلاحية على الرول المستثنى المحدد فقط من الرتب التي أمكن تعديلها.`, components: [] });
+        return interaction.editReply({ content: `اكتمل Reset mention. تم تعديل ${changed} رتبة إجمالًا. ${sanctionStatus} تم تجاوز ${skipped} رتبة بسبب الإدارة أو ترتيب الرتب، وفشل تعديل ${failed} رتبة.`, components: [] });
     }
     if (action === 'toggle') {
         if (!settings.sanctionRoleId && !settings.enabled) return interaction.reply({ content: 'حدد رول العقوبة أولًا قبل تفعيل النظام.', flags: MessageFlags.Ephemeral });
