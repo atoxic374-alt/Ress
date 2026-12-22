@@ -356,11 +356,11 @@ async function execute(message, args, { responsibilities, client, scheduleSave, 
     updateTimeout = setTimeout(() => {
       const respCommand = client.commands.get('resp');
       if (respCommand && respCommand.updateEmbedMessage) {
-          respCommand.updateEmbedMessage(client);
+          respCommand.updateEmbedMessage(client).catch(error => console.error('خطأ في تحديث رسالة Resp:', error));
       }
-      const setupCommand = client.commands.get('setup');
-      if (setupCommand && setupCommand.updateAllSetupMenus) {
-          setupCommand.updateAllSetupMenus(client);
+      const categoriesCommand = client.commands.get('ctg') || client.commands.get('respcategories');
+      if (categoriesCommand && categoriesCommand.updateAllCategoriesEmbeds) {
+          categoriesCommand.updateAllCategoriesEmbeds(client).catch(error => console.error('خطأ في تحديث رسائل عرض المسؤوليات:', error));
       }
       console.log('✅ [DEBOUNCED] تم تحديث الإيمبدات');
     }, 3000);

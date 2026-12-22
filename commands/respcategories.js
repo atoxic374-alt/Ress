@@ -251,6 +251,7 @@ async function showCategoryRespsPage(interaction, categoryName, allRespNames, cu
 module.exports = {
     name: 'ctg',
     description: 'إدارة أقسام المسؤوليات',
+    updateAllCategoriesEmbeds,
 
     async handleInteraction(interaction, context) {
         const { client } = context;
