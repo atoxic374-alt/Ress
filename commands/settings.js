@@ -281,8 +281,18 @@ async function execute(message, args, { responsibilities, client, scheduleSave, 
       if (force || counters.logs % 10 === 0) await interaction.editReply({ content: `**Restore From Audit**\nجارٍ فحص سجلات آخر 4 ساعات : **${counters.logs}**\nمطابق : **${counters.matched}** | رولات مسترجعة : **${counters.restoredRoles}** | مسؤوليات مضافة : **${counters.addedResponsibilities}** | تخطي : **${counters.skipped}**`, embeds: [], components: [] }).catch(() => {});
     };
     try {
-      const logs = await interaction.guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 100 });
       const cutoff = Date.now() - (4 * 60 * 60 * 1000);
+      const auditEntries = [];
+      let before;
+      while (true) {
+        const page = await interaction.guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 100, ...(before ? { before } : {}) });
+        const pageEntries = [...page.entries.values()];
+        if (pageEntries.length === 0) break;
+        auditEntries.push(...pageEntries);
+        const oldest = pageEntries[pageEntries.length - 1];
+        if (oldest.createdTimestamp < cutoff || pageEntries.length < 100) break;
+        before = oldest.id;
+      }
       const linkedByRole = new Map();
       for (const [name, config] of Object.entries(responsibilities)) {
         for (const roleId of (Array.isArray(config?.roles) ? config.roles : [])) {
@@ -292,7 +302,7 @@ async function execute(message, args, { responsibilities, client, scheduleSave, 
         }
       }
       const candidates = [];
-      for (const entry of logs.entries.values()) {
+      for (const entry of auditEntries) {
         counters.logs++;
         if (entry.createdTimestamp < cutoff || !entry.targetId) continue;
         const reason = String(entry.reason || '');
