@@ -175,6 +175,105 @@ async function execute(message, args, { responsibilities, client, scheduleSave, 
     }
   }
 
+  // تشغيل محدود التوازي حتى لا نتجاوز حدود Discord مع إبقاء العملية سريعة.
+  async function forEachConcurrent(items, worker, concurrency = 4) {
+    let nextIndex = 0;
+    const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= items.length) return;
+        await worker(items[index]);
+      }
+    });
+    await Promise.all(runners);
+  }
+
+  function getLinkedResponsibilityEntries() {
+    return Object.entries(responsibilities).flatMap(([name, config]) => {
+      const roleIds = Array.isArray(config?.roles) ? [...new Set(config.roles.map(String))] : [];
+      return roleIds.map(roleId => ({ name, config, roleId }));
+    });
+  }
+
+  async function refreshAllResponsibilityRoles(interaction) {
+    const dbSnapshot = await dbManager.getResponsibilities().catch(error => {
+      console.error('Refresh Roles database read failed:', error);
+      return null;
+    });
+    if (dbSnapshot && typeof dbSnapshot === 'object') {
+      for (const [name, config] of Object.entries(dbSnapshot)) {
+        if (!responsibilities[name]) responsibilities[name] = config;
+      }
+    }
+    await interaction.guild.members.fetch().catch(() => {});
+    const entries = getLinkedResponsibilityEntries();
+    const counters = { checked: 0, fixed: 0, removed: 0, added: 0, missingRoles: 0, errors: 0 };
+    await interaction.deferUpdate();
+    const report = async (force = false) => {
+      if (force || counters.checked === entries.length || counters.checked % 3 === 0) {
+        await interaction.editReply({ content: `**Refresh Roles**\nجارٍ فحص رولات المسؤوليات : **${counters.checked} / ${entries.length}**\nتمت الإصلاحات : **${counters.fixed}** | إضافات : **${counters.added}** | إزالات : **${counters.removed}** | أخطاء : **${counters.errors}**`, embeds: [], components: [] }).catch(() => {});
+      }
+    };
+    await forEachConcurrent(entries, async ({ name }) => {
+      try {
+        const config = responsibilities[name] || {};
+        const roleIds = Array.isArray(config.roles) ? [...new Set(config.roles.map(String))] : [];
+        const roleEntries = await Promise.all(roleIds.map(async roleId => ({ role: await interaction.guild.roles.fetch(roleId).catch(() => null), roleId })));
+        const supervisorUtils = require('../utils/responsibilitySupervisors');
+        const allowed = new Set((config.responsibles || []).map(String));
+        const supervisors = new Set((supervisorUtils.getSupervisors(interaction.guild.id, name).userIds || []).map(String));
+        for (const { role, roleId } of roleEntries) {
+          if (!role) { counters.missingRoles++; continue; }
+          const candidates = new Set([...role.members.keys(), ...allowed]);
+          await forEachConcurrent([...candidates], async userId => {
+            const member = await interaction.guild.members.fetch(userId).catch(() => null);
+            if (!member) return;
+            const authorized = allowed.has(String(userId)) || supervisors.has(String(userId)) || supervisorUtils.isSupervisorForResponsibility(interaction.guild.id, name, member);
+            const hasRole = member.roles.cache.has(roleId);
+            if (authorized && !hasRole) { await member.roles.add(role, `Refresh Roles: ${name}`); counters.added++; counters.fixed++; }
+            else if (!authorized && hasRole) { await member.roles.remove(role, `Refresh Roles: ${name}`); counters.removed++; counters.fixed++; }
+          }, 4);
+        }
+      } catch (error) { counters.errors++; console.error(`Refresh Roles failed for ${name}:`, error); }
+      counters.checked++;
+      await report();
+    }, 4);
+    await saveResponsibilities();
+    await updateRespEmbeds(client);
+    await report(true);
+    const resultEmbed = colorManager.createEmbed().setTitle('Refresh Roles').setDescription(`تم فحص رولات المسؤوليات وإصلاح التناقضات بنجاح\n\nChecked : **${counters.checked}**\nFixed : **${counters.fixed}**\nRoles added : **${counters.added}**\nRoles removed : **${counters.removed}**\nMissing roles : **${counters.missingRoles}**\nErrors : **${counters.errors}**`);
+    await interaction.editReply({ content: '', embeds: [resultEmbed], components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('back_to_roles_center').setLabel('Back to Roles Center').setStyle(ButtonStyle.Secondary))] });
+  }
+
+  async function addResponsibleRoleMembers(interaction) {
+    await interaction.guild.members.fetch().catch(() => {});
+    const entries = getLinkedResponsibilityEntries();
+    const counters = { checked: 0, added: 0, skipped: 0, missingRoles: 0, errors: 0 };
+    await interaction.deferUpdate();
+    const report = async (force = false) => {
+      if (force || counters.checked === entries.length || counters.checked % 3 === 0) await interaction.editReply({ content: `**Add Resp**\nجارٍ مراجعة رولات المسؤوليات : **${counters.checked} / ${entries.length}**\nتمت الإضافة : **${counters.added}** | تخطي : **${counters.skipped}** | أخطاء : **${counters.errors}**`, embeds: [], components: [] }).catch(() => {});
+    };
+    await forEachConcurrent(entries, async ({ name, config, roleId }) => {
+      try {
+        const role = await interaction.guild.roles.fetch(roleId).catch(() => null);
+        if (!role) { counters.missingRoles++; return; }
+        if (!Array.isArray(config.responsibles)) config.responsibles = [];
+        const existing = new Set(config.responsibles.map(String));
+        for (const member of role.members.values()) {
+          if (existing.has(String(member.id))) counters.skipped++;
+          else { config.responsibles.push(String(member.id)); existing.add(String(member.id)); counters.added++; }
+        }
+      } catch (error) { counters.errors++; console.error(`Add Resp failed for ${name}:`, error); }
+      counters.checked++;
+      await report();
+    }, 4);
+    await saveResponsibilities();
+    await updateRespEmbeds(client);
+    await report(true);
+    const resultEmbed = colorManager.createEmbed().setTitle('Add Resp').setDescription(`تمت مراجعة أعضاء رولات المسؤوليات وإضافتهم للمسؤوليات المقابلة\n\nAdded : **${counters.added}**\nSkipped : **${counters.skipped}**\nMissing roles : **${counters.missingRoles}**\nErrors : **${counters.errors}**`);
+    await interaction.editReply({ content: '', embeds: [resultEmbed], components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('back_to_roles_center').setLabel('Back to Roles Center').setStyle(ButtonStyle.Secondary))] });
+  }
+
   // دالة مساعدة لتحديث الإيمبدات بتأخير
   let updateTimeout = null;
   function updateRespEmbeds(client) {
@@ -556,12 +655,17 @@ async function execute(message, args, { responsibilities, client, scheduleSave, 
       .setLabel('Remove All Roles')
       .setStyle(ButtonStyle.Danger);
 
+    const allRolesBtn = new ButtonBuilder()
+      .setCustomId('settings_responsibility_roles_all_roles_btn')
+      .setLabel('All roles')
+      .setStyle(ButtonStyle.Primary);
+
     const backBtn = new ButtonBuilder()
       .setCustomId('back_to_menu')
       .setLabel('الرجوع للقائمة الرئيسية')
       .setStyle(ButtonStyle.Secondary);
 
-    rows.push(new ActionRowBuilder().addComponents(deleteBtn, backBtn));
+    rows.push(new ActionRowBuilder().addComponents(deleteBtn, allRolesBtn, backBtn));
 
     if (!interaction.replied && !interaction.deferred) {
       await interaction.update({ embeds: [embed], components: rows });
@@ -1805,6 +1909,24 @@ const deleteButton = new ButtonBuilder()
         
         const modal = buildResponsibilityRolesModal(0, selected);
         await interaction.showModal(modal);
+      } else if (interaction.customId === 'settings_responsibility_roles_all_roles_btn') {
+        const allRolesEmbed = colorManager.createEmbed()
+          .setTitle('All Roles')
+          .setDescription('اختر العملية المطلوبة لمراجعة رولات المسؤوليات وتحديث البيانات بدقة :')
+          .addFields(
+            { name: 'Refresh Roles', value: 'يفحص قاعدة البيانات والمسؤوليات والرولات، ثم يضيف أو يزيل الرول عند وجود تناقض مع عرض عداد التقدم.' },
+            { name: 'Add Resp', value: 'يضيف أعضاء رولات المسؤوليات إلى المسؤولية المقابلة تلقائياً، ويتخطى الموجودين مسبقاً.' }
+          );
+        const allRolesRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('settings_responsibility_roles_refresh_all_btn').setLabel('Refresh Roles').setStyle(ButtonStyle.Primary),
+          new ButtonBuilder().setCustomId('settings_responsibility_roles_add_resp_btn').setLabel('Add Resp').setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId('back_to_roles_center').setLabel('Back').setStyle(ButtonStyle.Secondary)
+        );
+        await interaction.update({ embeds: [allRolesEmbed], components: [allRolesRow] });
+      } else if (interaction.customId === 'settings_responsibility_roles_refresh_all_btn') {
+        await refreshAllResponsibilityRoles(interaction);
+      } else if (interaction.customId === 'settings_responsibility_roles_add_resp_btn') {
+        await addResponsibleRoleMembers(interaction);
       } else if (interaction.customId === 'settings_responsibility_roles_delete_all_btn') {
         const deleteEmbed = colorManager.createEmbed()
           .setTitle('**تأكيد عملية الحذف**')
