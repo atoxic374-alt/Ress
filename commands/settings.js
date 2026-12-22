@@ -1,5 +1,5 @@
 const { getBotConfigPath, writeBotConfigFile } = require('../utils/storagePaths');
-const { EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder, UserSelectMenuBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, RoleSelectMenuBuilder } = require('discord.js');
+const { EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder, UserSelectMenuBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, RoleSelectMenuBuilder, AuditLogEvent } = require('discord.js');
 const { logEvent } = require('../utils/logs_system.js');
 const colorManager = require('../utils/colorManager.js');
 const { isUserBlocked } = require('./block.js');
@@ -271,6 +271,71 @@ async function execute(message, args, { responsibilities, client, scheduleSave, 
     await updateRespEmbeds(client);
     await report(true);
     const resultEmbed = colorManager.createEmbed().setTitle('Add Resp').setDescription(`تمت مراجعة أعضاء رولات المسؤوليات وإضافتهم للمسؤوليات المقابلة\n\nAdded : **${counters.added}**\nSkipped : **${counters.skipped}**\nMissing roles : **${counters.missingRoles}**\nErrors : **${counters.errors}**`);
+    await interaction.editReply({ content: '', embeds: [resultEmbed], components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('back_to_roles_center').setLabel('Back to Roles Center').setStyle(ButtonStyle.Secondary))] });
+  }
+
+  async function restoreResponsibilityRolesFromAudit(interaction) {
+    const counters = { logs: 0, matched: 0, restoredRoles: 0, addedResponsibilities: 0, skipped: 0, errors: 0 };
+    await interaction.deferUpdate();
+    const progress = async (force = false) => {
+      if (force || counters.logs % 10 === 0) await interaction.editReply({ content: `**Restore From Audit**\nجارٍ فحص سجلات آخر 4 ساعات : **${counters.logs}**\nمطابق : **${counters.matched}** | رولات مسترجعة : **${counters.restoredRoles}** | مسؤوليات مضافة : **${counters.addedResponsibilities}** | تخطي : **${counters.skipped}**`, embeds: [], components: [] }).catch(() => {});
+    };
+    try {
+      const logs = await interaction.guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 100 });
+      const cutoff = Date.now() - (4 * 60 * 60 * 1000);
+      const linkedByRole = new Map();
+      for (const [name, config] of Object.entries(responsibilities)) {
+        for (const roleId of (Array.isArray(config?.roles) ? config.roles : [])) {
+          const key = String(roleId);
+          if (!linkedByRole.has(key)) linkedByRole.set(key, []);
+          linkedByRole.get(key).push({ name, config });
+        }
+      }
+      const candidates = [];
+      for (const entry of logs.entries.values()) {
+        counters.logs++;
+        if (entry.createdTimestamp < cutoff || !entry.targetId) continue;
+        const reason = String(entry.reason || '');
+        if (!/رولات\s*المسؤوليات|مسؤولية|responsibility\s*roles?/i.test(reason)) continue;
+        const removedChanges = (entry.changes || []).filter(change => change.key === '$remove');
+        const removedRoleIds = removedChanges.flatMap(change => {
+          const values = change.new || change.old || change.value || [];
+          return (Array.isArray(values) ? values : [values]).map(value => String(value?.id || value)).filter(id => linkedByRole.has(id));
+        });
+        for (const roleId of new Set(removedRoleIds)) candidates.push({ entry, roleId });
+      }
+      counters.matched = candidates.length;
+      const processed = new Set();
+      await forEachConcurrent(candidates, async ({ entry, roleId }) => {
+        const key = `${entry.targetId}:${roleId}`;
+        if (processed.has(key)) { counters.skipped++; return; }
+        processed.add(key);
+        try {
+          const member = await interaction.guild.members.fetch(entry.targetId).catch(() => null);
+          const role = await interaction.guild.roles.fetch(roleId).catch(() => null);
+          if (!member || !role) { counters.skipped++; return; }
+          const linked = linkedByRole.get(roleId) || [];
+          await Promise.all([
+            member.roles.cache.has(roleId) ? Promise.resolve() : member.roles.add(role, 'Restore responsibility role from audit log').then(() => { counters.restoredRoles++; }),
+            (async () => {
+              for (const { name, config } of linked) {
+                if (!Array.isArray(config.responsibles)) config.responsibles = [];
+                if (config.responsibles.map(String).includes(String(member.id))) counters.skipped++;
+                else { config.responsibles.push(String(member.id)); counters.addedResponsibilities++; }
+              }
+            })()
+          ]);
+        } catch (error) { counters.errors++; console.error('Restore From Audit failed:', error); }
+        await progress();
+      }, 4);
+    } catch (error) {
+      counters.errors++;
+      console.error('Audit log restore failed:', error);
+    }
+    await saveResponsibilities();
+    await updateRespEmbeds(client);
+    await progress(true);
+    const resultEmbed = colorManager.createEmbed().setTitle('Restore From Audit').setDescription(`تم فحص سجلات آخر 4 ساعات وإرجاع الرولات والمسؤوليات المطابقة\n\nAudit logs checked : **${counters.logs}**\nMatched records : **${counters.matched}**\nRoles restored : **${counters.restoredRoles}**\nResponsibilities added : **${counters.addedResponsibilities}**\nSkipped : **${counters.skipped}**\nErrors : **${counters.errors}**`);
     await interaction.editReply({ content: '', embeds: [resultEmbed], components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('back_to_roles_center').setLabel('Back to Roles Center').setStyle(ButtonStyle.Secondary))] });
   }
 
@@ -1926,7 +1991,23 @@ const deleteButton = new ButtonBuilder()
       } else if (interaction.customId === 'settings_responsibility_roles_refresh_all_btn') {
         await refreshAllResponsibilityRoles(interaction);
       } else if (interaction.customId === 'settings_responsibility_roles_add_resp_btn') {
+        const addRespEmbed = colorManager.createEmbed()
+          .setTitle('Add Resp')
+          .setDescription('اختر مصدر البيانات لإضافة أو استرجاع مسؤوليات الأعضاء :')
+          .addFields(
+            { name: 'From Current Roles', value: 'يفحص أعضاء رولات المسؤوليات الحالية ويضيفهم للمسؤولية المقابلة، مع تخطي الموجود مسبقاً.' },
+            { name: 'Restore From Audit', value: 'يفحص سجلات آخر 4 ساعات، ويسترجع الرول والمسؤولية من سجلات إزالة رولات المسؤوليات المطابقة.' }
+          );
+        const addRespRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('settings_responsibility_roles_add_current_btn').setLabel('From Current Roles').setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId('settings_responsibility_roles_restore_audit_btn').setLabel('Restore From Audit').setStyle(ButtonStyle.Primary),
+          new ButtonBuilder().setCustomId('settings_responsibility_roles_all_roles_btn').setLabel('Back').setStyle(ButtonStyle.Secondary)
+        );
+        await interaction.update({ embeds: [addRespEmbed], components: [addRespRow] });
+      } else if (interaction.customId === 'settings_responsibility_roles_add_current_btn') {
         await addResponsibleRoleMembers(interaction);
+      } else if (interaction.customId === 'settings_responsibility_roles_restore_audit_btn') {
+        await restoreResponsibilityRolesFromAudit(interaction);
       } else if (interaction.customId === 'settings_responsibility_roles_delete_all_btn') {
         const deleteEmbed = colorManager.createEmbed()
           .setTitle('**تأكيد عملية الحذف**')
