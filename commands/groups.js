@@ -487,9 +487,6 @@ const TOP_BOARD_REFRESH_MS = 30_000;
 const topPanelRefreshTimers = new Map();
 const topPanelRefreshChannels = new Map();
 const topPanelMessageIds = new Map();
-const memberPanelRefreshTimers = new Map();
-const memberPanelRefreshChannels = new Map();
-const memberPanelMessageIds = new Map();
 const memberPanelLocks = new Map();
 const groupRoleSyncLocks = new Set();
 const groupResourceLocks = new Map();
@@ -843,25 +840,10 @@ function scheduleTopPanelRefresh(channel, guild, options = {}) {
   topPanelRefreshChannels.set(key, String(channel?.id || ''));
 }
 function scheduleMemberPanelRefresh(channel, guild) {
-  const key = String(guild?.id || '');
-  if (!key || !channel?.id) return;
-  const previous = memberPanelRefreshTimers.get(key);
-  if (previous && memberPanelRefreshChannels.get(key) === String(channel.id)) return;
-  if (previous) clearInterval(previous);
-  const timer = setInterval(() => {
-    if (channel.deleted || !channel.isTextBased?.()) {
-      clearInterval(timer);
-      if (memberPanelRefreshTimers.get(key) === timer) memberPanelRefreshTimers.delete(key);
-      memberPanelRefreshChannels.delete(key);
-      return;
-    }
-    sendMemberControlPanels(channel, guild, { schedule: false, allowCreate: false }).catch(error => {
-      console.error('[groups] automatic member-board refresh failed:', error?.message || error);
-    });
-  }, TOP_BOARD_REFRESH_MS);
-  timer.unref?.();
-  memberPanelRefreshTimers.set(key, timer);
-  memberPanelRefreshChannels.set(key, String(channel.id));
+  if (!channel?.id || !channel.isTextBased?.()) return;
+  sendMemberControlPanels(channel, guild, { schedule: false, allowCreate: true }).catch(error => {
+    console.error('[groups] member control panel startup sync failed:', error?.message || error);
+  });
 }
 function messageContainsMarker(message, marker) {
   try {
@@ -1274,38 +1256,13 @@ async function handleTopBonusConfirm(interaction, action, parts) {
     return interaction.followUp(responsePayload({ content: pointsAdjustmentError(error), ephemeral: true, allowedMentions: { parse: [] } }));
   }
 }
-function memberGroupPayload(guild, groupId) {
-  // The member-control channel is the public control surface for every group.
-  // Keep all actions behind currentManager() permission checks, but expose the
-  // complete control set here instead of publishing an information-only card.
-  return controlGroupPayload(guild, Number(groupId));
+function memberOverviewPayload(guild) {
+  // One shared button panel; group resolution and access checks happen per click.
+  return { ...controlGroupPayload(guild, 0), allowedMentions: { parse: [] } };
 }
-async function sendGroupPanel(channel, guild, groupId, { allowCreate = true } = {}) {
-  const payload = { ...memberGroupPayload(guild, groupId), allowedMentions: { parse: [] } };
-  const id = Number(groupId);
-  const key = `${channel?.id || ''}:${id}`;
-  const messages = await channel?.messages?.fetch?.({ limit: 100 }).catch(() => null);
-  const botId = guild?.client?.user?.id;
-  const marker = `groups_member:info:${id}`;
-  const known = memberPanelMessageIds.get(key);
-  const knownMessage = known ? await channel?.messages?.fetch?.(String(known)).catch(() => null) : null;
-  const existing = knownMessage?.edit ? knownMessage : messages && [...messages.values()].filter(message =>
-    (!botId || message.author?.id === botId) && messageContainsMarker(message, marker)
-  ).sort((a, b) => Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0)).pop();
-  if (existing?.edit) {
-    const edited = await existing.edit(payload).catch(() => null);
-    if (edited) { memberPanelMessageIds.set(key, String(edited.id)); return edited; }
-  }
-  if (!allowCreate) return null;
-  try {
-    const sent = await channel.send(payload);
-    if (sent?.id) memberPanelMessageIds.set(key, String(sent.id));
-    return sent;
-  }
-  catch (error) {
-    console.error(`تعذر إرسال لوحة معلومات القروب ${groupId}:`, error?.stack || error?.message || error);
-    return null;
-  }
+async function sendGroupPanel(channel, guild, groupId, options = {}) {
+  const result = await sendMemberControlPanels(channel, guild, options);
+  return result?.message || null;
 }
 async function sendGroupAdminPanel(channel, guild, groupId) {
   if (!channel?.send) return null;
@@ -1316,7 +1273,6 @@ async function sendMemberControlPanels(channel, guild, { schedule = true, allowC
   if (memberPanelLocks.has(key)) return memberPanelLocks.get(key);
   const work = (async () => {
     const groups = await gm.listGroups(guild.id);
-    const activeIds = new Set(groups.map(group => String(group.id)));
     const botId = guild?.client?.user?.id;
     const existingMessages = await channel?.messages?.fetch?.({ limit: 100 }).catch(error => {
       console.warn('[groups] member panel message fetch failed:', error?.message || error);
@@ -1325,48 +1281,36 @@ async function sendMemberControlPanels(channel, guild, { schedule = true, allowC
     if (existingMessages) {
       for (const message of existingMessages.values()) {
         if (botId && message.author?.id !== botId) continue;
-        const match = JSON.stringify(message.components || []).match(/groups_member:info:(\d+)/);
-        if (match && !activeIds.has(match[1])) await message.delete?.('Remove stale managed group member panel').catch(error => console.warn('[groups] stale member panel delete failed:', error?.message || error));
+        const rawMessage = JSON.stringify(typeof message?.toJSON === 'function' ? message.toJSON() : message);
+        const oldGroupPanel = rawMessage.match(/groups_member:info:(\d+)/);
+        if (oldGroupPanel && Number(oldGroupPanel[1]) > 0) {
+          await message.delete?.('Replace per-group member controls with the single shared control panel').catch(error => console.warn('[groups] old member panel cleanup failed:', error?.message || error));
+        }
       }
     }
-    let published = 0;
-    for (let offset = 0; offset < groups.length; offset += 5) {
-      const batch = groups.slice(offset, offset + 5);
-      const results = await Promise.all(batch.map(group => sendGroupPanel(channel, guild, group.id, { allowCreate }).catch(error => {
-        console.error(`[groups] member panel update failed for group ${group.id}:`, error?.message || error);
-        return null;
-      })));
-      published += results.filter(Boolean).length;
-    }
-    const overview = await sendMemberOverviewPanel(channel, guild, groups.length, { allowCreate }).catch(error => {
+    const overview = await sendMemberOverviewPanel(channel, guild, groups.length, { allowCreate, existingMessages }).catch(error => {
       console.error('[groups] member overview panel update failed:', error?.message || error);
       return null;
     });
-    if (schedule) scheduleMemberPanelRefresh(channel, guild);
-    return { total: groups.length, published, failed: groups.length - published, overview: Boolean(overview) };
+    return { total: groups.length, published: overview ? 1 : 0, failed: overview ? 0 : 1, overview: Boolean(overview), message: overview };
   })();
   memberPanelLocks.set(key, work);
   try { return await work; } finally { if (memberPanelLocks.get(key) === work) memberPanelLocks.delete(key); }
 }
-function memberOverviewPayload(guild, groupCount) {
-  const description = groupCount
-    ? `تم العثور على ${groupCount} قروب نشط. لوحات التحكم الخاصة بكل قروب موجودة في هذه القناة.`
-    : 'لا توجد قروبات نشطة الآن. ستظهر لوحة كل قروب هنا عند إنشائه.';
-  const c = baseContainer(guild, 'MEMBER DASHBOARD', description);
-  const notice = button('groups_member:overview', 'لوحات القروبات تظهر هنا', ButtonStyle.Secondary).setDisabled(true);
-  c.addActionRowComponents(new ActionRowBuilder().addComponents(notice));
-  return componentsV2Payload(c);
-}
-async function sendMemberOverviewPanel(channel, guild, groupCount, { allowCreate = true } = {}) {
-  const payload = memberOverviewPayload(guild, groupCount);
-  const messages = await channel?.messages?.fetch?.({ limit: 100 }).catch(() => null);
+async function sendMemberOverviewPanel(channel, guild, groupCount, { allowCreate = true, existingMessages = null } = {}) {
+  const payload = memberOverviewPayload(guild);
+  const messages = existingMessages || await channel?.messages?.fetch?.({ limit: 100 }).catch(() => null);
   const botId = guild?.client?.user?.id;
-  const existing = messages && [...messages.values()].filter(message =>
-    (!botId || message.author?.id === botId) && messageContainsMarker(message, 'groups_member:overview')
-  ).sort((a, b) => Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0)).pop();
+  const panels = messages ? [...messages.values()].filter(message =>
+    (!botId || message.author?.id === botId)
+      && (messageContainsMarker(message, 'groups_member:overview') || messageContainsMarker(message, 'groups_member:info:0'))
+  ).sort((a, b) => Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0)) : [];
+  const existing = panels.pop();
+  for (const duplicate of panels) {
+    await duplicate.delete?.('Keep only one shared group member control panel').catch(error => console.warn('[groups] duplicate shared panel cleanup failed:', error?.message || error));
+  }
   if (existing?.edit) {
-    const edited = await existing.edit(payload).catch(() => null);
-    if (edited) return edited;
+    return existing;
   }
   if (!allowCreate) return null;
   return channel.send(payload);
@@ -1820,9 +1764,9 @@ async function handleSetupSelection(interaction, prefix, action) {
         resultText += ' وتم نشر لوحة التوب في القناة.';
       } else if (action === 'memberchannel') {
         const result = await sendMemberControlPanels(channel, interaction.guild);
-        resultText += result.total
-          ? ` تم تحديث لوحات ${result.published} من ${result.total} قروب نشط${result.failed ? `، وتعذر إرسال ${result.failed}` : ''}${result.overview ? '.' : '، وتعذر إرسال لوحة الملخص.'}`
-          : result.overview ? ' وتم نشر لوحة توضيحية؛ ستظهر لوحات القروبات عند إنشائها.' : ' لا توجد قروبات نشطة بعد، وتعذر إرسال لوحة الملخص.';
+        resultText += result.overview
+          ? ' تم نشر أو العثور على لوحة تحكم موحدة واحدة لجميع القروبات.'
+          : ' تعذر نشر لوحة التحكم الموحدة.';
       }
     } catch (error) {
       console.error(`تعذر نشر لوحة ${action} في ${channelId}:`, error?.stack || error?.message || error);
@@ -2536,7 +2480,7 @@ async function cachedSettings(guildId){const hit=settingsCache.get(String(guildI
 function pruneRuntimeCaches(client) {
   const guildIds = new Set([...client.guilds.cache.keys()].map(String));
   const keepGuildKey = key => guildIds.has(String(key).split(':')[0]);
-  for (const map of [activityCache, settingsCache, reconciliationSignatures, reconciliationCursors, topPanelLocks, topPanelRefreshTimers, topPanelRefreshChannels, topPanelMessageIds, memberPanelLocks, memberPanelRefreshTimers, memberPanelRefreshChannels, memberPanelMessageIds, threadReconcileTimers]) {
+  for (const map of [activityCache, settingsCache, reconciliationSignatures, reconciliationCursors, topPanelLocks, topPanelRefreshTimers, topPanelRefreshChannels, topPanelMessageIds, memberPanelLocks, threadReconcileTimers]) {
     for (const key of map.keys()) if (!keepGuildKey(key)) map.delete(key);
   }
   for (const map of [voiceStarts, voiceChannels, lastMessageAt, lastSkipAuditAt]) {
@@ -4021,12 +3965,28 @@ async function advancePermission(interaction, flow) {
   }
   throw new Error('INVALID_SELECTION');
 }
+async function resolveManagedGroupsForPanel(interaction) {
+  const settings = await gm.getSettings(interaction.guild.id);
+  const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+  if (!member) return [];
+  const groups = await gm.listGroups(interaction.guild.id);
+  return groups.filter(group => group.status === 'active' && gm.canManageGroup(interaction.client, settings, group, member));
+}
 async function handleGroupExtensions(interaction) {
   const [prefix, action, groupIdRaw, scope] = String(interaction.customId || '').split(':');
-  if (!['groups_control', 'groups_flow'].includes(prefix) && !(prefix === 'groups_admin' && ['add', 'import'].includes(action))) return false;
+  if (!['groups_control', 'groups_flow', 'groups_pick'].includes(prefix) && !(prefix === 'groups_admin' && ['add', 'import'].includes(action))) return false;
   let flow;
   try {
     if (!interaction.guild) throw new Error('NO_PERMISSION');
+    if (prefix === 'groups_pick') {
+      const [, , requestedAction, requestedScope, actorId] = String(interaction.customId || '').split(':');
+      if (String(actorId) !== String(interaction.user.id)) throw new Error('NO_PERMISSION');
+      const selectedGroupId = Number(interaction.values?.[0]);
+      if (!Number.isSafeInteger(selectedGroupId) || selectedGroupId <= 0) throw new Error('GROUP_NOT_FOUND');
+      await currentManager(interaction, selectedGroupId, ['mute', 'unmute', 'kick', 'allow', 'deny', 'permission'].includes(requestedAction));
+      interaction.customId = `groups_control:${requestedAction}:${selectedGroupId}:${requestedScope || 'all'}`;
+      return handleGroupExtensions(interaction);
+    }
     if (prefix === 'groups_admin') {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       await currentSystem(interaction);
@@ -4034,7 +3994,25 @@ async function handleGroupExtensions(interaction) {
       return interaction.editReply(entitySelect(interaction.guild, flow, 'ADD EXISTING GROUP', 'اختر الرول. بعد ذلك يمكنك اختيار الرومات الموجودة أو الضغط على «لا يوجد» لإنشائها تلقائيًا باسم الرول.', new RoleSelectMenuBuilder().setPlaceholder('رول القروب الموجود')));
     }
     if (prefix === 'groups_control') {
-      const groupId = Number(groupIdRaw);
+      let groupId = Number(groupIdRaw);
+      if (groupId === 0) {
+        const manageable = await resolveManagedGroupsForPanel(interaction);
+        if (!manageable.length) throw new Error('NO_PERMISSION');
+        const menu = new StringSelectMenuBuilder()
+          .setCustomId(`groups_pick:${action}:${scope || 'all'}:${interaction.user.id}`)
+          .setPlaceholder('اختر القروب الذي تريد التحكم به')
+          .setMinValues(1)
+          .setMaxValues(1)
+          .addOptions(manageable.slice(0, 25).map(group => ({
+            label: safe(group.name || `قروب ${group.id}`, 100),
+            value: String(group.id),
+            description: `اختيار ${safe(group.name || 'القروب', 90)} لتنفيذ هذا الإجراء`
+          })));
+        const content = manageable.length > 25
+          ? 'اختر القروب المستهدف. تظهر أول 25 قروبًا تملك صلاحية إدارتها.'
+          : 'اختر القروب المستهدف؛ ستُفحص صلاحيتك عليه مجددًا قبل تنفيذ الإجراء.';
+        return interaction.reply({ content, components: [new ActionRowBuilder().addComponents(menu)], flags: MessageFlags.Ephemeral });
+      }
       if (!Number.isSafeInteger(groupId) || groupId <= 0) throw new Error('GROUP_NOT_FOUND');
       if (action === 'limit') {
         await currentManager(interaction, groupId);

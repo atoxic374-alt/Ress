@@ -188,11 +188,6 @@ function getRetryDelayMs(error, fallbackMs = 120000) {
     return fallbackMs;
 }
 
-function getUnavailableGuildRetryDelayMs(attempt, baseMs) {
-    const attemptIndex = Math.max(0, Math.min(10, Number(attempt || 1) - 1));
-    return Math.min(6 * 60 * 60 * 1000, baseMs * (2 ** attemptIndex));
-}
-
 // Discord's unfiltered GuildMemberManager.fetch() requests the whole guild over
 // Gateway opcode 8. A single-member REST lookup avoids chunking/rate-limit spikes.
 async function fetchGuildMemberById(guild, userId) {
@@ -1298,15 +1293,11 @@ async function checkVacations(client) {
             try {
                 const guild = await fetchGuildOnce(vacation.guildId);
                 if (!guild) {
-                    vacation.guildRetryCount = (Number(vacation.guildRetryCount) || 0) + 1;
-                    const retryDelay = getUnavailableGuildRetryDelayMs(vacation.guildRetryCount, 300000);
-                    vacation.guildRetryAt = now + retryDelay;
+                    vacation.guildRetryAt = now + 300000;
                     saveVacations(vacations);
-                    console.warn(`⚠️ لا يمكن الوصول إلى سيرفر الإجازة للمستخدم ${userId}; ستعاد المحاولة بعد ${Math.ceil(retryDelay / 60000)} دقيقة.`);
+                    console.warn(`⚠️ لا يمكن الوصول إلى سيرفر الإجازة للمستخدم ${userId}; ستعاد المحاولة بعد 5 دقائق.`);
                     continue;
                 }
-                vacation.guildRetryCount = 0;
-                vacation.guildRetryAt = null;
                 const result = await endVacation(guild, client, userId, 'Auto');
                 if (result.success) {
                     console.log(`✅ تم إنهاء إجازة المستخدم ${userId}; ${result.rolesRestored?.length || 0} رول أُعيد، وأي تعذر محفوظ للاستعادة.`);
@@ -1334,15 +1325,12 @@ async function checkVacations(client) {
             try {
                 const guild = await fetchGuildOnce(pendingData.guildId);
                 if (!guild) {
-                    pendingData.guildRetryCount = (Number(pendingData.guildRetryCount) || 0) + 1;
-                    const retryDelay = getUnavailableGuildRetryDelayMs(pendingData.guildRetryCount, 600000);
-                    pendingData.nextAttemptAt = Date.now() + retryDelay;
+                    pendingData.nextAttemptAt = Date.now() + 600000;
                     pendingData.lastAttempt = new Date().toISOString();
                     saveVacations(vacations);
-                    console.warn(`⚠️ لا يمكن الوصول لسيرفر الاستعادة للمستخدم ${userId}; تأجيل الفحص ${Math.ceil(retryDelay / 60000)} دقيقة.`);
+                    console.warn(`⚠️ لا يمكن الوصول لسيرفر الاستعادة للمستخدم ${userId}; تأجيل الفحص 10 دقائق.`);
                     continue;
                 }
-                pendingData.guildRetryCount = 0;
                 await attemptPendingRestoration(guild, client, userId, pendingData, vacations);
             } catch (error) {
                 pendingData.lastAttempt = new Date().toISOString();

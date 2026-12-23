@@ -156,8 +156,7 @@ function userIsResponsible(member, owners) {
 // Name of the command exposed to users.  This is the Arabic word for
 // "problem" and allows moderators to remove the mute role from users
 // involved in problems without closing the case.
-const name = 'مشكله';
-const hidden = true;
+const name = 'sv';
 
 /**
  * Execute the مشكله command.  When invoked without arguments, this command
@@ -341,7 +340,6 @@ async function handleInteraction(interaction, context) {
 
 module.exports = {
   name,
-  hidden,
   execute,
   handleInteraction
 };

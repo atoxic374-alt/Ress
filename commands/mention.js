@@ -23,7 +23,7 @@ const colorManager = require('../utils/colorManager.js');
 const { getDataDir } = require('../utils/storagePaths');
 
 const name = 'mention';
-const aliases = ['mt'];
+const aliases = ['mt', 'منشناتي', 'تصفير', 'فعالية'];
 const PREFIX = 'mention_';
 const SETTINGS_PATH = path.join(getDataDir(), 'mentionSettings.json');
 const LEGACY_STATE_DIR = path.join(getDataDir(), 'mentionState');
@@ -61,6 +61,7 @@ function normalizeGuildSettings(saved) {
         roleLimits: raw.roleLimits && typeof raw.roleLimits === 'object' ? { ...raw.roleLimits } : {},
         sanctionRoleId: typeof raw.sanctionRoleId === 'string' ? raw.sanctionRoleId : null,
         cooldownHours: Number.isFinite(raw.cooldownHours) && raw.cooldownHours > 0 ? raw.cooldownHours : 8,
+        counterWindowHours: Number.isFinite(raw.counterWindowHours) && raw.counterWindowHours > 0 ? raw.counterWindowHours : 24,
         managerRoleIds: Array.isArray(raw.managerRoleIds)
             ? [...new Set(raw.managerRoleIds.filter(id => typeof id === 'string'))].slice(0, MAX_MANAGER_ROLES)
             : [],
@@ -318,8 +319,16 @@ function clearedRecord() {
     };
 }
 
-function isWindowExpired(record, now = Date.now()) {
-    return !record.penaltyUntil && record.count > 0 && Boolean(record.windowStartedAt) && now - record.windowStartedAt >= COUNTER_WINDOW_MS;
+function getCounterWindowHours(settings) {
+    return Number.isFinite(settings?.counterWindowHours) && settings.counterWindowHours > 0 ? settings.counterWindowHours : 24;
+}
+
+function getCounterWindowMs(settings) {
+    return getCounterWindowHours(settings) * 60 * 60 * 1000;
+}
+
+function isWindowExpired(record, now = Date.now(), windowMs = COUNTER_WINDOW_MS) {
+    return !record.penaltyUntil && record.count > 0 && Boolean(record.windowStartedAt) && now - record.windowStartedAt >= windowMs;
 }
 
 function pruneExpiredPenaltyCache(now = Date.now()) {
@@ -416,37 +425,38 @@ function buildPanel(guild, client) {
             `**Managers :** ${managers.length ? managers.join(' ') : 'Not set'}`,
             `**Log Channel :** ${logChannel}`,
             `**Member Cooldown :** ${settings.cooldownHours} hours (starts when the role is removed)`,
-            '**Counter Window :** 24 hours (starts with the first counted mention)',
+            `**Counter Window :** ${getCounterWindowHours(settings)} hours (starts with the first counted mention)`,
+            `يتصفّر عداد كل عضو تلقائيًا بعد ${getCounterWindowHours(settings)} ساعة من أول منشن، ولا يتأثر العضو الذي تحت عقوبة. يستخدم المسؤولون الأوامر: reset و mention all و mention status.`,
             '**Role-Specific Limits :**',
             roleOverrides.length ? roleOverrides.join('\n') : 'None configured; the global limit applies.',
             '',
-            'يتصفّر عداد كل عضو تلقائيًا بعد 24 ساعة من أول منشن، ولا يتأثر العضو الذي تحت عقوبة. يستخدم المسؤولون الأوامر: mention reset و mention all و mention status.',
-            'تُحسب كل رسالة تحتوي @here أو @everyone مرة واحدة. وإذا كان لدى العضو أكثر من رتبة لها حد خاص، يطبّق عليه الحد الأقل.'
+            'تُحسب كل رسالة تحتوي @here أو @everyone مرة واحدة. وإذا كان لدى العضو أكثر من رتبة لها حد خاص، يطبّق عليه الحد الأعلى.'
         ].join('\n')))
         .addSeparatorComponents(new SeparatorBuilder());
 
     panel.addActionRowComponents(new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId(`${PREFIX}toggle`).setLabel(settings.enabled ? 'Disable System' : 'Enable System').setStyle(settings.enabled ? ButtonStyle.Danger : ButtonStyle.Success),
-        new ButtonBuilder().setCustomId(`${PREFIX}general_limit`).setLabel('Global Limit').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId(`${PREFIX}cooldown`).setLabel('Cooldown').setStyle(ButtonStyle.Secondary)
+        new ButtonBuilder().setCustomId(`${PREFIX}general_limit`).setLabel('Global Limit').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`${PREFIX}cooldown`).setLabel('Cooldown').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`${PREFIX}counter_window`).setLabel('Counter Window').setStyle(ButtonStyle.Secondary)
     ));
     panel.addActionRowComponents(new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`${PREFIX}sanction_role`).setLabel('Set Sanction Role').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId(`${PREFIX}sanction_role`).setLabel('Set Sanction Role').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(`${PREFIX}role_limit`).setLabel('Set Role Limit').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(`${PREFIX}remove_role_limit`).setLabel('Remove Role Limit').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(`${PREFIX}refresh`).setLabel('Refresh').setStyle(ButtonStyle.Secondary)
     ));
     panel.addActionRowComponents(new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`${PREFIX}manager_roles`).setLabel('Set Managers').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId(`${PREFIX}log_channel`).setLabel('Set Log Channel').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId(`${PREFIX}reset_mention`).setLabel('Reset mention').setStyle(ButtonStyle.Danger)
+        new ButtonBuilder().setCustomId(`${PREFIX}manager_roles`).setLabel('Set Managers').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`${PREFIX}log_channel`).setLabel('Set Log Channel').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`${PREFIX}reset_mention`).setLabel('Reset mention').setStyle(ButtonStyle.Secondary)
     ));
     panel.addSeparatorComponents(new SeparatorBuilder())
         .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${guild.name} • Mention System`));
     return { components: [panel], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } };
 }
 
-function buildCard(guild, { title, description = '', fields = [], body = [], accent = null, rows = [], footer = 'Mention System' }) {
+function buildCard(guild, { title, description = '', fields = [], body = [], accent = undefined, rows = [], footer = 'Mention System' }) {
     const container = new ContainerBuilder().setAccentColor(accent ?? parseColor(colorManager.getColor?.()));
     const icon = guild.iconURL?.({ extension: 'png', size: 128 });
     const head = new TextDisplayBuilder().setContent(`## ${title}${description ? `\n${description}` : ''}`);
@@ -454,11 +464,15 @@ function buildCard(guild, { title, description = '', fields = [], body = [], acc
         container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(head)
             .setThumbnailAccessory(new ThumbnailBuilder().setURL(icon).setDescription(guild.name)));
     } else container.addTextDisplayComponents(head);
-    const lines = fields.map(([label, value]) => `**${label} :** ${value}`);
+    const lines = fields.map(([label, value]) => `**${label}** :  ${value}`);
     if (body.length) lines.push(...(lines.length ? [''] : []), ...body);
-    if (lines.length) container.addSeparatorComponents(new SeparatorBuilder()).addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
+    if (lines.length) {
+        container.addSeparatorComponents(new SeparatorBuilder())
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
+    }
     for (const row of rows) container.addActionRowComponents(row);
-    container.addSeparatorComponents(new SeparatorBuilder()).addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${guild.name} • ${footer}`));
+    container.addSeparatorComponents(new SeparatorBuilder())
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${guild.name}  •  ${footer}`));
     return { components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } };
 }
 
@@ -486,20 +500,293 @@ async function respond(message, payload) {
 function buildHelpCard(guild, note = null) {
     return buildCard(guild, {
         title: 'Mention Commands',
-        description: note || 'أوامر إدارة نظام المنشن المتاحة للمسؤولين.',
+        description: note || '`reset @member`',
         fields: [
-            ['Reset', '`mention reset @member` — تصفير عداد العضو وفك عقوبته'],
-            ['All', '`mention all` — قائمة الأعضاء المقيّدين حاليًا'],
-            ['Status', '`mention status @member` — عرض عداد العضو وحالته']
-        ],
-        accent: 0x5865f2
+            ['منشناتي', '`منشناتي`'],
+            ['تصفير', '`reset @member`'],
+            ['الكل', '`mt all`'],
+            ['الحالة', '`mt status @member`']
+        ]
     });
 }
 
+const RESET_TOKENS = ['reset', 'ريست', 'تصفير'];
+
+
+const activeEventExemptions = new Map(); // `${guildId}:${userId}` -> { expiresAt, timer, roleId }
+const restoringMembers = new Set(); // `${guildId}:${userId}` while restoring role after penalty
+const removingPenaltyMembers = new Set(); // `${guildId}:${userId}` while removing sanction role
+
+const EVENT_TOKENS = ['event', 'فعالية', 'فعاليه'];
+const MAX_EVENT_DURATION_MS = 60 * 60 * 1000; // 1 hour max
+
+function eventKey(guildId, userId) {
+    return `${guildId}:${userId}`;
+}
+
+function isEventToken(token) {
+    return EVENT_TOKENS.includes(String(token || '').trim().toLowerCase());
+}
+
+function getActiveEventExemption(guildId, userId, now = Date.now()) {
+    const key = eventKey(guildId, userId);
+    const entry = activeEventExemptions.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= now) {
+        if (entry.timer) clearTimeout(entry.timer);
+        activeEventExemptions.delete(key);
+        return null;
+    }
+    return entry;
+}
+
+function parseEventDurationMs(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return { error: 'يرجى تحديد مدة الفعالية (الحد الأقصى ساعة واحدة / 60 دقيقة).' };
+
+    // Match explicit units first: e.g. "30m", "30 دقيقة", "1h", "1 ساعة", "45 ثانية"
+    const unitMatch = /^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|ث|ثانية|ثانيه|ثواني|m|min|mins|minute|minutes|د|دقيقة|دقيقه|دقائق|h|hr|hrs|hour|hours|س|ساعة|ساعه|ساعات)?$/i.exec(text);
+    if (!unitMatch) {
+        return { error: 'صيغة الوقت غير صحيحة. اكتب رقمًا مثل `30` (بالدقائق) أو `45m` أو `1h` بحد أقصى ساعة واحدة.' };
+    }
+
+    const num = Number(unitMatch[1]);
+    if (!Number.isFinite(num) || num <= 0) {
+        return { error: 'يجب أن يكون وقت الفعالية أكبر من 0 وبحد أقصى ساعة واحدة.' };
+    }
+
+    const unit = (unitMatch[2] || 'm').toLowerCase();
+    let ms;
+    if (['s', 'sec', 'secs', 'second', 'seconds', 'ث', 'ثانية', 'ثانيه', 'ثواني'].includes(unit)) {
+        ms = Math.round(num * 1000);
+    } else if (['h', 'hr', 'hrs', 'hour', 'hours', 'س', 'ساعة', 'ساعه', 'ساعات'].includes(unit)) {
+        ms = Math.round(num * 60 * 60 * 1000);
+    } else {
+        ms = Math.round(num * 60 * 1000);
+    }
+
+    if (ms < 1000) {
+        return { error: 'أقل مدة للفعالية هي ثانية واحدة.' };
+    }
+    if (ms > MAX_EVENT_DURATION_MS) {
+        return { error: 'أقصى وقت للفعالية هو ساعة واحدة (60 دقيقة).' };
+    }
+    return { durationMs: ms };
+}
+
+function formatDurationArabic(ms) {
+    const totalSeconds = Math.max(1, Math.round(ms / 1000));
+    if (totalSeconds < 60) return `${totalSeconds} ثانية`;
+    const totalMinutes = Math.floor(totalSeconds / 60);
+    const remSeconds = totalSeconds % 60;
+    if (totalMinutes < 60) {
+        return remSeconds ? `${totalMinutes} دقيقة و ${remSeconds} ثانية` : `${totalMinutes} دقيقة`;
+    }
+    const hours = Math.floor(totalMinutes / 60);
+    const remMinutes = totalMinutes % 60;
+    const parts = [];
+    if (hours) parts.push(hours === 1 ? 'ساعة واحدة' : hours === 2 ? 'ساعتان' : `${hours} ساعات`);
+    if (remMinutes) parts.push(`${remMinutes} دقيقة`);
+    return parts.join(' و ');
+}
+
+async function activateEventExemption(guild, targetMember, durationMs, client, byUserId) {
+    const key = eventKey(guild.id, targetMember.id);
+    const prev = activeEventExemptions.get(key);
+    if (prev?.timer) clearTimeout(prev.timer);
+
+    const now = Date.now();
+    const expiresAt = now + durationMs;
+    const settings = getGuildSettings(guild.id);
+    const sanctionRoleId = settings.sanctionRoleId || null;
+
+    const timer = setTimeout(async () => {
+        const current = activeEventExemptions.get(key);
+        if (!current || current.expiresAt > Date.now()) return;
+        activeEventExemptions.delete(key);
+
+        const freshMember = await getMemberCachedOrFetch(guild, targetMember.id, { forceFetch: true }).catch(() => null);
+        const freshSettings = getGuildSettings(guild.id);
+        const roleId = current.roleId || freshSettings.sanctionRoleId;
+        const role = roleId ? await resolveRole(guild, roleId) : null;
+        const limit = freshMember ? getEffectiveLimit(freshMember, freshSettings) : freshSettings.generalLimit;
+
+        if (freshMember && role && canBotManageRole(guild, client, role) && !freshMember.roles.cache.has(role.id)) {
+            restoringMembers.add(`${guild.id}:${freshMember.id}`);
+            try {
+                await freshMember.roles.add(role, 'Event mention exemption ended; restore mention role');
+            } catch (error) {
+                console.warn(`[Mention] Failed restoring role after event for ${freshMember.id}:`, error.message);
+            } finally {
+                restoringMembers.delete(`${guild.id}:${freshMember.id}`);
+            }
+        }
+
+        const endDmText = `**- انتهت فترة استثناء المنشن الخاصة بالفعالية في سيرفر : ${guild.name}، وسيتم استعادة حساب منشن الهير (الحد المسموح: ${limit}).**`;
+        await freshMember?.send?.({ content: endDmText, allowedMentions: { parse: [] } }).catch(() => null);
+
+        void sendMentionLog(guild, client, {
+            title: 'Event Exemption Ended',
+            description: 'انتهت مدة استثناء المنشن الخاصة بالفعالية وتمت استعادة حساب منشن الهير.',
+            accent: 0x2ecc71,
+            fields: [
+                ['العضو', `<@${targetMember.id}>`],
+                ['الحد المسموح', `${limit} منشن`]
+            ]
+        });
+    }, durationMs);
+    timer.unref?.();
+
+    activeEventExemptions.set(key, {
+        expiresAt,
+        timer,
+        roleId: sanctionRoleId,
+        grantedBy: byUserId
+    });
+
+    const durationLabel = formatDurationArabic(durationMs);
+    const dmText = `**- لقد اخذت استثناء للمنشنات لمدة : ${durationLabel}
+لاتمام الفعالية .**`;
+    await targetMember.send({ content: dmText, allowedMentions: { parse: [] } }).catch(err => {
+        console.warn(`[Mention] Could not DM event exemption to ${targetMember.id}:`, err.message);
+    });
+
+    void sendMentionLog(guild, client, {
+        title: 'Event Exemption Granted',
+        description: 'تم منح العضو استثناءً مؤقتًا لعداد المنشنات أثناء الفعالية.',
+        accent: 0x3498db,
+        fields: [
+            ['العضو', `<@${targetMember.id}>`],
+            ['المدة', durationLabel],
+            ['ينتهي', `<t:${Math.floor(expiresAt / 1000)}:R>`],
+            ['بواسطة', `<@${byUserId}>`]
+        ]
+    });
+
+    return { expiresAt, durationLabel };
+}
+
+async function runEventCommand(message, client, parts, settings) {
+    const guild = message.guild;
+    const targetId = extractTargetFromMessage(message, parts, 1);
+    if (!targetId) {
+        return respond(message, buildCard(guild, {
+            title: 'أمر الفعالية',
+            description: 'اكتب الأمر مع منشن أو آيدي العضو مثل: `فعالية @member` أو `event @member`',
+            accent: 0xe67e22
+        }));
+    }
+
+    const [targetMember, record] = await Promise.all([
+        getMemberCachedOrFetch(guild, targetId, { forceFetch: true }),
+        getMemberRecord(guild.id, targetId)
+    ]);
+
+    if (!targetMember) {
+        return respond(message, buildCard(guild, {
+            title: 'العضو غير موجود',
+            description: 'لم يتم العثور على هذا العضو داخل السيرفر.',
+            accent: 0xe74c3c
+        }));
+    }
+
+    const now = Date.now();
+    const windowMs = getCounterWindowMs(settings);
+    const limit = getEffectiveLimit(targetMember, settings);
+    const count = isWindowExpired(record, now, windowMs) ? 0 : record.count;
+    const remaining = Math.max(0, limit - count);
+    const sanctionRoleName = guild.roles.cache.get(settings.sanctionRoleId || record.penaltyRoleId)?.name || 'رول الهير';
+
+    const statusLines = [
+        `**العضو** :  <@${targetMember.id}> (\`${targetMember.id}\`)`,
+        `**عدد المنشنات الحالية** :  ${count} من ${limit} مسموح`,
+        `**المتبقي قبل سحب الرول** :  ${remaining} منشن`
+    ];
+    if (record.penaltyUntil && record.penaltyUntil > now) {
+        statusLines.push(`**حالة العقوبة** :  مسحوب (${sanctionRoleName}) — ينتهي <t:${Math.floor(record.penaltyUntil / 1000)}:R>`);
+    } else {
+        statusLines.push(`**حالة العقوبة** :  لا يوجد منع حاليًا`);
+    }
+    const existingEx = getActiveEventExemption(guild.id, targetMember.id, now);
+    if (existingEx) {
+        statusLines.push(`**استثناء الفعالية الحالي** :  نشط وينتهي <t:${Math.floor(existingEx.expiresAt / 1000)}:R>`);
+    }
+
+    await respond(message, buildCard(guild, {
+        title: 'بيانات العضو — استثناء الفعالية',
+        description: `${statusLines.join('\n')}\n\n**ضع وقت الفعالية** (الحد الأقصى ساعة واحدة، مثل: \`30\` للدقائق أو \`45m\` أو \`1h\`):`,
+        accent: 0x5865f2
+    }));
+
+    const collector = message.channel.createMessageCollector({
+        filter: m => m.author?.id === message.author.id && !m.author?.bot,
+        max: 1,
+        time: 60_000
+    });
+
+    collector.on('collect', async replyMsg => {
+        const parsed = parseEventDurationMs(replyMsg.content);
+        if (parsed.error) {
+            await replyMsg.reply({ content: parsed.error, allowedMentions: { parse: [] } }).catch(() => null);
+            return;
+        }
+        const activated = await activateEventExemption(guild, targetMember, parsed.durationMs, client, message.author.id);
+        await replyMsg.reply({
+            content: `**- تم تفعيل استثناء الفعالية للعضو <@${targetMember.id}> لمدة ${activated.durationLabel} (ينتهي <t:${Math.floor(activated.expiresAt / 1000)}:R>).**`,
+            allowedMentions: { parse: [], users: [targetMember.id] }
+        }).catch(() => null);
+    });
+
+    collector.on('end', async (collected, reason) => {
+        if (reason === 'time' && collected.size === 0) {
+            await message.channel.send({
+                content: `انتهى وقت تحديد مدة الفعالية لـ <@${targetMember.id}>؛ أعد كتابة الأمر عند الحاجة.`,
+                allowedMentions: { parse: [] }
+            }).catch(() => null);
+        }
+    });
+}
+
+function isStandaloneEventMessage(message, args = []) {
+    const parts = (Array.isArray(args) ? args : []).map(String).filter(Boolean);
+    if (parts.length > 0 && isEventToken(parts[0])) return true;
+    const rawContent = String(message?.content || '').trim();
+    if (!rawContent) return false;
+    const tokens = rawContent.split(/\s+/);
+    const first = String(tokens[0] || '').toLowerCase();
+    const second = String(tokens[1] || '').toLowerCase();
+    if (isEventToken(first)) return true;
+    if (/^[^\w\u0600-\u06FF\s]{1,5}(?:event|فعالية|فعاليه)$/i.test(first)) return true;
+    if (/^[^\w\u0600-\u06FF\s]{1,5}$/.test(first) && isEventToken(second)) return true;
+    return false;
+}
+
+async function handleStandaloneEvent(message, { client, BOT_OWNERS = [] } = {}) {
+    if (!message?.guild || message.author?.bot) return false;
+    if (!isStandaloneEventMessage(message)) return false;
+    const settings = getGuildSettings(message.guild.id);
+    const owner = isBotOwner(message.author, message.member, BOT_OWNERS || global.BOT_OWNERS || []);
+    const manager = owner || isMentionManager(message.member, settings);
+    if (!manager) return false;
+    const parts = String(message.content || '').trim().split(/\s+/).filter(Boolean);
+    try {
+        await runEventCommand(message, client, parts, settings);
+    } catch (error) {
+        console.error('[Mention] Standalone event failed:', error);
+        await respond(message, buildCard(message.guild, {
+            title: 'Mention Error',
+            description: 'حدث خطأ أثناء تنفيذ أمر الفعالية؛ حاول مرة أخرى.',
+            accent: 0xe74c3c
+        })).catch(() => null);
+    }
+    return true;
+}
+
 const SUBCOMMANDS = {
-    reset: ['reset', 'ريست', 'تصفير'],
+    reset: RESET_TOKENS,
     all: ['all', 'list', 'الكل', 'قائمة'],
-    status: ['status', 'info', 'حالة']
+    status: ['status', 'info', 'حالة', 'منشناتي'],
+    event: EVENT_TOKENS
 };
 
 function resolveSubcommand(token) {
@@ -507,10 +794,41 @@ function resolveSubcommand(token) {
     return Object.keys(SUBCOMMANDS).find(key => SUBCOMMANDS[key].includes(word)) || null;
 }
 
+function isResetToken(token) {
+    return RESET_TOKENS.includes(String(token || '').trim().toLowerCase());
+}
+
+function isStandaloneResetMessage(message, args = []) {
+    const parts = (Array.isArray(args) ? args : []).map(String).filter(Boolean);
+    if (parts.length > 0 && isResetToken(parts[0])) return true;
+    const rawContent = String(message?.content || '').trim();
+    if (!rawContent) return false;
+    const tokens = rawContent.split(/\s+/);
+    const first = String(tokens[0] || '').toLowerCase();
+    const second = String(tokens[1] || '').toLowerCase();
+    if (isResetToken(first)) return true;
+    if (/^[^\w\u0600-\u06FF\s]{1,5}(?:reset|ريست|تصفير)$/i.test(first)) return true;
+    if (/^[^\w\u0600-\u06FF\s]{1,5}$/.test(first) && isResetToken(second)) return true;
+    return false;
+}
+
 function parseTargetId(raw) {
-    const text = String(raw || '');
-    const match = /^<@!?(\d{17,20})>$/.exec(text) || /^(\d{17,20})$/.exec(text);
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    const match = /<@!?(\d{17,20})>/.exec(text) || /\b(\d{17,20})\b/.exec(text) || /^(\d{17,20})$/.exec(text);
     return match ? match[1] : null;
+}
+
+function extractTargetFromMessage(message, parts, startIndex = 1) {
+    const mentionedUser = message?.mentions?.users?.find(u => !u.bot) || message?.mentions?.users?.first() || null;
+    if (mentionedUser?.id) return mentionedUser.id;
+    for (let i = startIndex; i < parts.length; i++) {
+        const parsed = parseTargetId(parts[i]);
+        if (parsed) return parsed;
+    }
+    const rawContent = String(message?.content || '');
+    const idMatch = /\b(\d{17,20})\b/.exec(rawContent);
+    return idMatch ? idMatch[1] : null;
 }
 
 async function resetMember(guild, userId, client) {
@@ -540,11 +858,11 @@ async function resetMember(guild, userId, client) {
 
 async function runResetCommand(message, client, parts, settings, owner) {
     const guild = message.guild;
-    const targetId = parseTargetId(parts[1]);
-    if (!targetId) return respond(message, buildHelpCard(guild, 'حدد العضو بمنشن أو ID مثل: mention reset @member'));
+    const targetId = extractTargetFromMessage(message, parts, 1);
+    if (!targetId) return respond(message, buildHelpCard(guild, 'حدد العضو بمنشن أو ID مثل: `reset @member`'));
     if (targetId === client.user.id) return respond(message, buildHelpCard(guild, 'لا يمكن تصفير عداد البوت.'));
     if (targetId === message.author.id && !owner) {
-        return respond(message, buildCard(guild, { title: 'Reset Denied', description: 'لا يمكنك تصفير عداد نفسك؛ اطلب من مسؤول آخر.', accent: 0xe74c3c }));
+        return respond(message, buildCard(guild, { title: 'Reset Failed', description: 'لا يمكنك تصفير عداد نفسك.', accent: 0xe74c3c }));
     }
     const release = await acquireMemberLock(`${guild.id}:${targetId}`);
     let outcome;
@@ -556,25 +874,40 @@ async function runResetCommand(message, client, parts, settings, owner) {
     const limit = target ? getEffectiveLimit(target, settings) : settings.generalLimit;
     const by = `<@${message.author.id}>`;
     if (outcome.status === 'clean') {
-        return respond(message, buildCard(guild, { title: 'Nothing to Reset', description: 'هذا العضو ليس لديه عداد أو عقوبة حاليًا.', fields: [['Member', `<@${targetId}>`]], accent: 0x95a5a6 }));
+        return respond(message, buildCard(guild, {
+            title: 'Nothing To Reset',
+            description: 'لا يوجد عداد أو منع نشط على هذا العضو.',
+            fields: [
+                ['العضو', `<@${targetId}>`],
+                ['المنشنات الحالية', `0 من ${limit}`],
+                ['العقوبة', 'لا يوجد']
+            ],
+            accent: 0x95a5a6
+        }));
     }
     if (outcome.status === 'failed') {
         return respond(message, buildCard(guild, {
-            title: 'Reset Failed', description: 'تعذر إرجاع الرول؛ تحقق من صلاحية Manage Roles وترتيب رتبة البوت.',
-            fields: [['Member', `<@${targetId}>`]], accent: 0xe74c3c
+            title: 'Reset Failed',
+            description: 'تعذر إرجاع الرول؛ راجع Manage Roles وترتيب رتب البوت.',
+            fields: [
+                ['العضو', `<@${targetId}>`],
+                ['العداد السابق', `${outcome.previousCount} من ${limit}`]
+            ],
+            accent: 0xe74c3c
         }));
     }
     const pending = outcome.status === 'pending';
     const card = {
         title: pending ? 'Reset Pending' : 'Mention Reset',
         description: pending
-            ? 'العضو خارج السيرفر؛ سيُرجَّع له الرول ويُصفَّر عداده عند عودته.'
-            : `تم تصفير عداد العضو${outcome.hadPenalty ? ' وفك عقوبته.' : '.'}`,
+            ? 'العضو خارج السيرفر؛ يُرجّع الرول ويُصفّر عند عودته.'
+            : (outcome.hadPenalty ? 'تم تصفير العداد وفك المنع وإرجاع الرول.' : 'تم تصفير العداد.'),
         fields: [
-            ['Member', `<@${targetId}>`],
-            ['Previous Counter', `${outcome.previousCount} / ${limit}`],
-            ['Penalty', outcome.hadPenalty ? (pending ? 'Removed on return' : 'Removed') : 'None'],
-            ['By', by]
+            ['العضو', `<@${targetId}>`],
+            ['العداد السابق', `${outcome.previousCount} من ${limit}`],
+            ['العداد الحالي', `0 من ${limit}`],
+            ['العقوبة', outcome.hadPenalty ? (pending ? 'عند عودة العضو' : 'تم الفك وإرجاع الرول') : 'لا يوجد'],
+            ['بواسطة', by]
         ],
         accent: pending ? 0xe67e22 : 0x3498db
     };
@@ -582,36 +915,87 @@ async function runResetCommand(message, client, parts, settings, owner) {
     return respond(message, buildCard(guild, card));
 }
 
-async function runStatusCommand(message, client, parts, settings) {
+async function handleStandaloneReset(message, { client, BOT_OWNERS = [] } = {}) {
+    if (!message?.guild || message.author?.bot) return false;
+    if (!isStandaloneResetMessage(message)) return false;
+    const settings = getGuildSettings(message.guild.id);
+    const owner = isBotOwner(message.author, message.member, BOT_OWNERS || global.BOT_OWNERS || []);
+    const manager = owner || isMentionManager(message.member, settings);
+    if (!manager) return false;
+    const parts = String(message.content || '').trim().split(/\s+/).filter(Boolean);
+    try {
+        await runResetCommand(message, client, parts, settings, owner);
+    } catch (error) {
+        console.error('[Mention] Standalone reset failed:', error);
+        await respond(message, buildCard(message.guild, {
+            title: 'Mention Error',
+            description: 'حدث خطأ أثناء تنفيذ التصفير؛ حاول مرة أخرى.',
+            accent: 0xe74c3c
+        })).catch(() => null);
+    }
+    return true;
+}
+
+async function runStatusCommand(message, client, parts, settings, { canInspectOthers = false } = {}) {
     const guild = message.guild;
-    const targetId = parts[1] ? parseTargetId(parts[1]) : message.author.id;
-    if (!targetId) return respond(message, buildHelpCard(guild, 'حدد العضو بمنشن أو ID مثل: mention status @member'));
+    const candidateTarget = canInspectOthers ? extractTargetFromMessage(message, parts, 1) : null;
+    const hasExplicitTargetArg = Boolean(message?.mentions?.users?.size) || parts.slice(1).some(p => Boolean(parseTargetId(p)));
+    if (!canInspectOthers && hasExplicitTargetArg) {
+        return respond(message, buildCard(guild, { title: 'Mention Status', description: 'عرض حالة عضو آخر متاح للمسؤولين فقط.', accent: 0xe67e22 }));
+    }
+    const isSelfOnly = !candidateTarget;
+    const targetId = isSelfOnly ? message.author.id : candidateTarget;
     const [target, record] = await Promise.all([
         getMemberCachedOrFetch(guild, targetId),
         getMemberRecord(guild.id, targetId)
     ]);
-    const now = Date.now();
-    const limit = target ? getEffectiveLimit(target, settings) : settings.generalLimit;
-    const count = isWindowExpired(record, now) ? 0 : record.count;
-    let penalty = 'None';
-    if (record.penaltyUntil) {
-        penalty = record.penaltyUntil > now
-            ? `${record.penaltyApplied ? 'Active' : 'Pending'} until <t:${Math.floor(record.penaltyUntil / 1000)}:R>`
-            : 'Restoring role';
+    if (isSelfOnly && target?.permissions?.has?.(PermissionsBitField.Flags.Administrator)) {
+        return respond(message, {
+            components: [
+                new ContainerBuilder()
+                    .setAccentColor(parseColor(colorManager.getColor?.()))
+                    .addTextDisplayComponents(new TextDisplayBuilder().setContent('**- انت ستريشن مالك حدود منشن **'))
+            ],
+            flags: MessageFlags.IsComponentsV2,
+            allowedMentions: { parse: [] }
+        });
     }
-    const windowText = !record.penaltyUntil && count > 0 && record.windowStartedAt
-        ? `Resets <t:${Math.floor((record.windowStartedAt + COUNTER_WINDOW_MS) / 1000)}:R>`
-        : 'Not running';
+    const now = Date.now();
+    const windowMs = getCounterWindowMs(settings);
+    const limit = target ? getEffectiveLimit(target, settings) : settings.generalLimit;
+    const count = isWindowExpired(record, now, windowMs) ? 0 : record.count;
+    const remaining = Math.max(0, limit - count);
+    const sanctionRoleName = guild.roles.cache.get(settings.sanctionRoleId || record.penaltyRoleId)?.name || 'رول الهير';
+
+    const fields = [
+        ['العضو', `<@${targetId}>${target ? '' : ' (غادر السيرفر)'}`],
+        ['عدد منشناتك الحالية', `${count} من ${limit} مسموح`],
+        ['المتبقي قبل سحب الرول', `${remaining} منشن`]
+    ];
+
+    if (record.penaltyUntil) {
+        const restoreText = record.penaltyUntil > now
+            ? `<t:${Math.floor(record.penaltyUntil / 1000)}:R>`
+            : 'الآن (جارٍ الإرجاع)';
+        fields.push(['المتبقي حتى يتم إرجاع رول الهير لك', restoreText]);
+        fields.push([
+            'حالة العقوبة',
+            record.penaltyUntil > now
+                ? (record.penaltyApplied ? `مسحوب (${sanctionRoleName})` : 'قيد السحب')
+                : 'جارٍ إرجاع الرول'
+        ]);
+    } else {
+        const resetText = count > 0 && record.windowStartedAt
+            ? `<t:${Math.floor((record.windowStartedAt + windowMs) / 1000)}:R>`
+            : 'لم يبدأ العداد بعد';
+        fields.push(['المتبقي على تصفير المنشن', resetText]);
+        fields.push(['حالة العقوبة', 'لا يوجد منع حاليًا']);
+    }
+
     return respond(message, buildCard(guild, {
-        title: 'Mention Status',
-        description: 'حالة العضو الحالية في نظام المنشن.',
-        fields: [
-            ['Member', `<@${targetId}>${target ? '' : ' (left server)'}`],
-            ['Counter', `${count} / ${limit}`],
-            ['Window', windowText],
-            ['Penalty', penalty]
-        ],
-        accent: 0x5865f2
+        title: isSelfOnly ? 'My Mentions' : 'Mention Status',
+        description: isSelfOnly ? 'حالة منشناتك الحالية.' : 'حالة منشنات العضو الحالية.',
+        fields
     }));
 }
 
@@ -624,6 +1008,7 @@ async function buildRestrictedList(guild, client, page = 0) {
     const current = Math.min(Math.max(0, Number.isInteger(page) ? page : 0), pages - 1);
     const offset = current * LIST_PAGE_SIZE;
 
+    const windowMs = getCounterWindowMs(getGuildSettings(guild.id));
     const [rows, counting] = await Promise.all([
         db.all(
             'SELECT user_id, penalty_until, penalty_applied FROM mention_member_state WHERE guild_id=? AND penalty_until IS NOT NULL ORDER BY penalty_until ASC LIMIT ? OFFSET ?',
@@ -631,7 +1016,7 @@ async function buildRestrictedList(guild, client, page = 0) {
         ),
         db.get(
             'SELECT COUNT(*) AS total FROM mention_member_state WHERE guild_id=? AND penalty_until IS NULL AND mention_count>0 AND window_started_at>?',
-            [guild.id, now - COUNTER_WINDOW_MS]
+            [guild.id, now - windowMs]
         )
     ]);
 
@@ -651,28 +1036,74 @@ async function buildRestrictedList(guild, client, page = 0) {
         description: 'الأعضاء الذين سُحب منهم رول المنشن مؤقتًا حاليًا.',
         fields: [['Restricted', String(totalRestricted)], ['Counting', String(counting?.total || 0)], ['Page', `${current + 1} / ${pages}`]],
         body,
-        rows: [nav],
-        accent: 0xe74c3c
+        rows: [nav]
     });
+}
+
+function isDirectMyMentionsInvocation(message, parts) {
+    const firstArg = String(parts[0] || '').trim().toLowerCase();
+    if (firstArg === 'منشناتي') return true;
+    const content = String(message?.content || '').trim();
+    if (!content) return false;
+    const tokens = content.split(/\s+/);
+    const firstToken = String(tokens[0] || '').toLowerCase();
+    const secondToken = String(tokens[1] || '').toLowerCase();
+    if (firstToken === 'منشناتي' || secondToken === 'منشناتي') return true;
+    return /^(?:[^\w\u0600-\u06FF\s]{1,5})?منشناتي$/i.test(firstToken);
 }
 
 async function execute(message, args = [], { client, BOT_OWNERS = [] } = {}) {
     if (!message.guild) return;
     const settings = getGuildSettings(message.guild.id);
     const owner = isBotOwner(message.author, message.member, BOT_OWNERS);
-    if (!owner && !isMentionManager(message.member, settings)) return;
+    const manager = owner || isMentionManager(message.member, settings);
     const parts = (Array.isArray(args) ? args : []).map(String).filter(Boolean);
+    if (isStandaloneResetMessage(message, parts)) {
+        if (!manager) return;
+        try {
+            return await runResetCommand(message, client, parts, settings, owner);
+        } catch (error) {
+            console.error('[Mention] Reset command failed:', error);
+            await respond(message, buildCard(message.guild, { title: 'Mention Error', description: 'حدث خطأ أثناء تنفيذ التصفير؛ حاول مرة أخرى.', accent: 0xe74c3c })).catch(() => null);
+            return;
+        }
+    }
+    if (isStandaloneEventMessage(message, parts)) {
+        if (!manager) return;
+        try {
+            return await runEventCommand(message, client, parts, settings);
+        } catch (error) {
+            console.error('[Mention] Event command failed:', error);
+            await respond(message, buildCard(message.guild, { title: 'Mention Error', description: 'حدث خطأ أثناء تنفيذ أمر الفعالية؛ حاول مرة أخرى.', accent: 0xe74c3c })).catch(() => null);
+            return;
+        }
+    }
+    if (isDirectMyMentionsInvocation(message, parts)) {
+        try {
+            return await runStatusCommand(message, client, ['منشناتي', ...parts.filter(p => p.toLowerCase() !== 'منشناتي')], settings, { canInspectOthers: manager });
+        } catch (error) {
+            console.error('[Mention] Direct "منشناتي" failed:', error);
+            await respond(message, buildCard(message.guild, { title: 'Mention Error', description: 'حدث خطأ أثناء تنفيذ الأمر؛ حاول مرة أخرى.' })).catch(() => null);
+            return;
+        }
+    }
     if (!parts.length) {
+        if (!manager) return;
         pruneDeletedReferences(message.guild);
         if (owner) return message.channel.send(buildPanel(message.guild, client));
         return respond(message, buildHelpCard(message.guild));
     }
     const sub = resolveSubcommand(parts[0]);
-    if (!sub) return respond(message, buildHelpCard(message.guild));
+    if (!sub) {
+        if (!manager) return;
+        return respond(message, buildHelpCard(message.guild));
+    }
+    if (sub !== 'status' && !manager) return;
     try {
         if (sub === 'reset') return await runResetCommand(message, client, parts, settings, owner);
         if (sub === 'all') return await respond(message, await buildRestrictedList(message.guild, client, 0));
-        return await runStatusCommand(message, client, parts, settings);
+        if (sub === 'event') return await runEventCommand(message, client, parts, settings);
+        return await runStatusCommand(message, client, parts, settings, { canInspectOthers: manager });
     } catch (error) {
         console.error(`[Mention] Subcommand "${sub}" failed:`, error);
         await respond(message, buildCard(message.guild, { title: 'Mention Error', description: 'حدث خطأ أثناء تنفيذ الأمر؛ حاول مرة أخرى.', accent: 0xe74c3c })).catch(() => null);
@@ -732,7 +1163,7 @@ function getEffectiveLimit(member, settings, extraRoleIds = []) {
         const value = settings.roleLimits[roleId];
         if (Number.isInteger(value) && value > 0) candidates.push(value);
     }
-    return Math.min(...candidates);
+    return Math.max(...candidates);
 }
 
 function getBotMember(guild, client) {
@@ -754,12 +1185,16 @@ async function imposePenalty(guild, member, client, record) {
         console.error(`[Mention] Bot cannot manage configured sanction role ${role.id} in ${guild.id}`);
         return false;
     }
+    const removeKey = `${guild.id}:${member.id}`;
     if (member.roles.cache.has(role.id)) {
+        removingPenaltyMembers.add(removeKey);
         try {
             await member.roles.remove(role, 'Mention limit reached; temporary role restriction');
         } catch (error) {
             console.error(`[Mention] Failed removing sanction role from ${member.id}:`, error.message);
             return false;
+        } finally {
+            setTimeout(() => removingPenaltyMembers.delete(removeKey), 1500).unref?.();
         }
     }
     record.penaltyStartedAt = Date.now();
@@ -788,6 +1223,7 @@ async function handleMassMention(message, client) {
     if (message.member?.permissions?.has?.(PermissionsBitField.Flags.Administrator)) return;
 
     const nowMs = Date.now();
+    if (getActiveEventExemption(message.guild.id, message.author.id, nowMs)) return;
     const cachedPenalty = activePenaltyCache.get(penaltyKey(message.guild.id, message.author.id));
     if (cachedPenalty && cachedPenalty.penaltyUntil > nowMs) return;
 
@@ -831,7 +1267,7 @@ async function handleMassMention(message, client) {
             if (!claim.changes) return { duplicate: true };
             const currentRecord = decodeMemberRecord(await tx.get('SELECT * FROM mention_member_state WHERE guild_id=? AND user_id=?', [guild.id, member.id]));
             if (currentRecord.penaltyUntil && currentRecord.penaltyUntil > txNow) return { active: true, record: currentRecord };
-            if (isWindowExpired(currentRecord, txNow)) { currentRecord.count = 0; currentRecord.warned = false; currentRecord.windowStartedAt = null; }
+            if (isWindowExpired(currentRecord, txNow, getCounterWindowMs(settings))) { currentRecord.count = 0; currentRecord.warned = false; currentRecord.windowStartedAt = null; }
             if (currentRecord.count === 0 || !currentRecord.windowStartedAt) currentRecord.windowStartedAt = txNow;
             currentRecord.count += 1;
             let penalty = false;
@@ -927,16 +1363,20 @@ async function finishPenalty(guild, userId, record, client, { manual = false, kn
         await deferRetry(guild.id, userId, record, ABSENT_MEMBER_RETRY_MS);
         return false;
     }
+    // Clear active penalty cache & record first so role lock won't conflict during restoration
+    activePenaltyCache.delete(penaltyKey(guild.id, userId));
+    await saveMemberRecord(guild.id, userId, clearedRecord());
     const role = record.restoreRole ? await resolveRole(guild, record.penaltyRoleId) : null;
     if (role) {
         if (!canBotManageRole(guild, client, role)) return false;
         if (!member.roles.cache.has(role.id)) {
+            const restoreKey = `${guild.id}:${userId}`;
+            restoringMembers.add(restoreKey);
             try { await member.roles.add(role, manual ? 'Mention restriction removed by a manager' : 'Mention restriction expired; restore original role'); }
             catch (error) { console.error(`[Mention] Failed restoring role for ${userId}:`, error.message); return false; }
+            finally { setTimeout(() => restoringMembers.delete(restoreKey), 1500).unref?.(); }
         }
     }
-    await saveMemberRecord(guild.id, userId, clearedRecord());
-    activePenaltyCache.delete(penaltyKey(guild.id, userId));
     if (record.penaltyApplied === false) return true;
     const currentLimit = getEffectiveLimit(member, getGuildSettings(guild.id), role ? [role.id] : []);
     let text;
@@ -965,9 +1405,12 @@ async function enforceActivePenalty(guild, userId, record, client, reason, known
     const role = await resolveRole(guild, record.penaltyRoleId);
     if (!role) return true;
     if (!canBotManageRole(guild, client, role)) return false;
+    const removeKey = `${guild.id}:${userId}`;
     if (member.roles.cache.has(role.id)) {
+        removingPenaltyMembers.add(removeKey);
         try { await member.roles.remove(role, reason); }
         catch (error) { console.error(`[Mention] Active penalty enforcement failed for ${userId}:`, error.message); return false; }
+        finally { setTimeout(() => removingPenaltyMembers.delete(removeKey), 1500).unref?.(); }
     }
     record.retryAt = null;
     await saveMemberRecord(guild.id, userId, record);
@@ -1092,6 +1535,8 @@ async function scheduleNextExpiry(client) {
 
 async function handleMemberRoleUpdate(oldMember, newMember, client) {
     if (!newMember?.guild || !newMember.id || newMember.user?.bot) return;
+    const pairKey = `${newMember.guild.id}:${newMember.id}`;
+    if (restoringMembers.has(pairKey) || removingPenaltyMembers.has(pairKey)) return;
     const key = penaltyKey(newMember.guild.id, newMember.id);
     const record = activePenaltyCache.get(key);
     if (!record) return;
@@ -1103,7 +1548,14 @@ async function handleMemberRoleUpdate(oldMember, newMember, client) {
     if (newMember.roles.cache.has(record.penaltyRoleId)) {
         const role = newMember.guild.roles.cache.get(record.penaltyRoleId);
         if (role && canBotManageRole(newMember.guild, client, role)) {
-            await newMember.roles.remove(role, 'Prevent re-adding restricted Mention role before expiry').catch(error => console.error(`[Mention] Role lock failed for ${newMember.id}:`, error.message));
+            removingPenaltyMembers.add(pairKey);
+            try {
+                await newMember.roles.remove(role, 'Prevent re-adding restricted Mention role before expiry');
+            } catch (error) {
+                console.error(`[Mention] Role lock failed for ${newMember.id}:`, error.message);
+            } finally {
+                setTimeout(() => removingPenaltyMembers.delete(pairKey), 1500).unref?.();
+            }
         }
     }
 }
@@ -1116,13 +1568,27 @@ async function handleMessageUpdate(oldMessage, newMessage, client) {
 
 async function sweepExpiredCounters() {
     const db = await ensureMentionStore();
+    await loadAllSettingsToCache();
     const now = Date.now();
     pruneExpiredPenaltyCache(now);
-    const result = await db.run(
-        'UPDATE mention_member_state SET mention_count=0, warned=0, window_started_at=NULL, updated_at=? WHERE penalty_until IS NULL AND mention_count>0 AND window_started_at IS NOT NULL AND window_started_at<=?',
-        [now, now - COUNTER_WINDOW_MS]
+    const guildWindows = new Map();
+    for (const [guildId, s] of settingsCache.entries()) {
+        guildWindows.set(guildId, getCounterWindowMs(s));
+    }
+    const rows = await db.all(
+        'SELECT guild_id, user_id, window_started_at FROM mention_member_state WHERE penalty_until IS NULL AND mention_count>0 AND window_started_at IS NOT NULL'
     );
-    const changes = Number(result?.changes) || 0;
+    let changes = 0;
+    for (const row of rows) {
+        const winMs = guildWindows.get(row.guild_id) ?? COUNTER_WINDOW_MS;
+        if (now - Number(row.window_started_at) >= winMs) {
+            const res = await db.run(
+                'UPDATE mention_member_state SET mention_count=0, warned=0, window_started_at=NULL, updated_at=? WHERE guild_id=? AND user_id=? AND penalty_until IS NULL',
+                [now, row.guild_id, row.user_id]
+            );
+            changes += Number(res?.changes) || 0;
+        }
+    }
     if (changes) console.log(`[Mention] Counter window: cleared ${changes} expired counter(s).`);
     return changes;
 }
@@ -1190,6 +1656,9 @@ async function handleInteraction(interaction, { client, BOT_OWNERS = [] }) {
         else if (action === 'cooldown_modal') {
             if (value > 8760) return interaction.reply({ content: 'مدة المنع القصوى 8760 ساعة (سنة).', flags: MessageFlags.Ephemeral });
             settings.cooldownHours = value;
+        } else if (action === 'counter_window_modal') {
+            if (value > 8760) return interaction.reply({ content: 'مدة نافذة العداد القصوى 8760 ساعة (سنة).', flags: MessageFlags.Ephemeral });
+            settings.counterWindowHours = value;
         } else if (action.startsWith('role_limit_modal_')) {
             const roleId = action.slice('role_limit_modal_'.length);
             if (!interaction.guild.roles.cache.has(roleId)) return interaction.reply({ content: 'الرول المحدد لم يعد موجودًا.', flags: MessageFlags.Ephemeral });
@@ -1299,6 +1768,7 @@ async function handleInteraction(interaction, { client, BOT_OWNERS = [] }) {
     }
     if (action === 'general_limit') return interaction.showModal(buildLimitModal(`${PREFIX}general_limit_modal`, 'Set Global Limit', 'mention_value', 'Maximum mass mentions', 'أدخل رقمًا مثل 3', settings.generalLimit));
     if (action === 'cooldown') return interaction.showModal(buildLimitModal(`${PREFIX}cooldown_modal`, 'Set Cooldown', 'mention_value', 'Cooldown hours (1-8760)', 'أدخل عدد الساعات مثل 8', settings.cooldownHours));
+    if (action === 'counter_window') return interaction.showModal(buildLimitModal(`${PREFIX}counter_window_modal`, 'Set Counter Window', 'mention_value', 'Counter window hours (1-8760)', 'أدخل عدد الساعات مثل 24', getCounterWindowHours(settings)));
     if (action === 'sanction_role') {
         const menu = new RoleSelectMenuBuilder().setCustomId(makeCustomId('sanction_role_select', panelMessageId)).setPlaceholder('اختر الرتبة التي تُسحب مؤقتًا').setMinValues(1).setMaxValues(1);
         return interaction.reply({ content: 'اختر رول العقوبة. يجب أن تكون رتبتها أدنى من أعلى رتبة للبوت.', components: [new ActionRowBuilder().addComponents(menu)], flags: MessageFlags.Ephemeral });
@@ -1308,7 +1778,7 @@ async function handleInteraction(interaction, { client, BOT_OWNERS = [] }) {
             .setPlaceholder('اختر رولات المسؤولين').setMinValues(0).setMaxValues(MAX_MANAGER_ROLES);
         const defaults = settings.managerRoleIds.filter(roleId => interaction.guild.roles.cache.has(roleId));
         if (defaults.length) menu.setDefaultRoles(...defaults);
-        return interaction.reply({ content: 'اختر رولات المسؤولين؛ أعضاؤها يقدرون يستخدمون mention reset و mention all و mention status. إلغاء كل الاختيارات يمسح القائمة.', components: [new ActionRowBuilder().addComponents(menu)], flags: MessageFlags.Ephemeral });
+        return interaction.reply({ content: 'اختر رولات المسؤولين؛ أعضاؤها يقدرون يستخدمون reset و mention all و mention status. إلغاء كل الاختيارات يمسح القائمة.', components: [new ActionRowBuilder().addComponents(menu)], flags: MessageFlags.Ephemeral });
     }
     if (action === 'log_channel') {
         const menu = new ChannelSelectMenuBuilder().setCustomId(makeCustomId('log_channel_select', panelMessageId))
@@ -1325,4 +1795,4 @@ async function handleInteraction(interaction, { client, BOT_OWNERS = [] }) {
     }
 }
 
-module.exports = { name, aliases, execute, registerInteractionHandler, buildPanel, getEffectiveLimit, handleMassMention, handleMessageUpdate, handleMemberRoleUpdate, handleMemberJoin: reconcileMember, initialize, reconcileGuild, sweepExpiredCounters, resetMember };
+module.exports = { name, aliases, execute, handleStandaloneReset, handleStandaloneEvent, registerInteractionHandler, buildPanel, getEffectiveLimit, handleMassMention, handleMessageUpdate, handleMemberRoleUpdate, handleMemberJoin: reconcileMember, initialize, reconcileGuild, sweepExpiredCounters, resetMember };

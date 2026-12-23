@@ -1,18 +1,11 @@
 const { ButtonBuilder, ActionRowBuilder, ButtonStyle, StringSelectMenuBuilder, UserSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, RoleSelectMenuBuilder, ChannelSelectMenuBuilder, ChannelType, MessageFlags } = require('discord.js');
-
-const SUPPORTED_PROMOTE_CHANNEL_TYPES = [
-    ChannelType.GuildText,
-    ChannelType.GuildAnnouncement,
-    ChannelType.GuildPublicThread,
-    ChannelType.GuildPrivateThread,
-    ChannelType.GuildNewsThread
-];
 const fs = require('fs');
 const path = require('path');
 const ms = require('ms');
 const moment = require('moment-timezone');
 const colorManager = require('../utils/colorManager');
 const promoteManager = require('../utils/promoteManager');
+const { listForumPosts } = require('../utils/logDestination');
 const { collectUserStats, formatDuration } = require('../utils/userStatsCollector');
 const { createPaginatedResponsibilityMenu, createPaginatedResponsibilityArray, handlePaginationInteraction } = require('../utils/responsibilityPagination');
 
@@ -575,7 +568,7 @@ async function handleSetupStep(interaction, context) {
             const channelSelect = new ChannelSelectMenuBuilder()
                 .setCustomId('promote_setup_log_channel')
                 .setPlaceholder(' اختر روم السجلات...')
-                .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
+                .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.PublicThread, ChannelType.PrivateThread, ChannelType.AnnouncementThread, ChannelType.GuildForum);
 
             const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -874,7 +867,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('promote_setup_log_channel')
             .setPlaceholder(' اختر روم السجلات...')
-            .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
+            .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.PublicThread, ChannelType.PrivateThread, ChannelType.AnnouncementThread, ChannelType.GuildForum);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -896,7 +889,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('promote_setup_log_channel')
             .setPlaceholder(' اختر روم السجلات...')
-            .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
+            .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.PublicThread, ChannelType.PrivateThread, ChannelType.AnnouncementThread, ChannelType.GuildForum);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -910,6 +903,18 @@ async function handleSetupStep(interaction, context) {
     // Handle log channel selection
     if (interaction.customId === 'promote_setup_log_channel') {
         const logChannelId = interaction.values[0];
+        const selectedChannel = await client.channels.fetch(logChannelId).catch(() => null);
+        if (selectedChannel?.type === ChannelType.GuildForum) {
+            const posts = await listForumPosts(client, logChannelId);
+            if (!posts.length) {
+                return interaction.update({ content: '❌ داخل الـForum لا يوجد أي Post متاح. أنشئ Post أولاً ثم أعد الاختيار.', components: [] });
+            }
+            const postSelect = new StringSelectMenuBuilder()
+                .setCustomId(`promote_setup_log_post_${logChannelId}`)
+                .setPlaceholder('اختر الـPost الموجود للسجلات...')
+                .addOptions(posts.map(post => ({ label: String(post.name || 'Post').slice(0, 100), value: post.id, description: 'سيتم إرسال السجلات داخل هذا الـPost' })));
+            return interaction.update({ content: 'اختر الـPost الموجود داخل الـForum ليكون سجل الترقيات:', components: [new ActionRowBuilder().addComponents(postSelect)] });
+        }
         settings.logChannel = logChannelId;
         saveJson(settingsPath, settings);
 
@@ -919,7 +924,7 @@ async function handleSetupStep(interaction, context) {
         const channelSelect = new ChannelSelectMenuBuilder()
             .setCustomId('promote_setup_menu_channel')
             .setPlaceholder(' اختر روم المنيو التفاعلي...')
-            .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
+            .addChannelTypes(ChannelType.GuildText);
 
         const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -928,6 +933,17 @@ async function handleSetupStep(interaction, context) {
             components: [channelRow]
         });
         return;
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('promote_setup_log_post_')) {
+        settings.logChannel = interaction.values[0];
+        saveJson(settingsPath, settings);
+        const setupEmbed = createSetupEmbed(3, settings, client);
+        const channelSelect = new ChannelSelectMenuBuilder()
+            .setCustomId('promote_setup_menu_channel')
+            .setPlaceholder(' اختر روم المنيو التفاعلي...')
+            .addChannelTypes(ChannelType.GuildText);
+        return interaction.update({ embeds: [setupEmbed], components: [new ActionRowBuilder().addComponents(channelSelect)] });
     }
 
     // Handle menu channel selection - final step
@@ -4569,6 +4585,16 @@ async function handlePromoteInteractions(interaction, context) {
     if (interaction.isChannelSelectMenu() && customId === 'promote_edit_log_channel_select') {
         const settingsPath = path.join(__dirname, '..', 'data', 'promoteSettings.json');
         const settings = readJson(settingsPath, {});
+        const selectedChannel = await context.client.channels.fetch(interaction.values[0]).catch(() => null);
+        if (selectedChannel?.type === ChannelType.GuildForum) {
+            const posts = await listForumPosts(context.client, interaction.values[0]);
+            if (!posts.length) return interaction.update({ content: '❌ لا يوجد أي Post داخل الـForum. أنشئ Post أولاً.', components: [] });
+            const postSelect = new StringSelectMenuBuilder()
+                .setCustomId(`promote_edit_log_post_${interaction.values[0]}`)
+                .setPlaceholder('اختر الـPost الموجود للسجلات...')
+                .addOptions(posts.map(post => ({ label: String(post.name || 'Post').slice(0, 100), value: post.id, description: 'سيتم إرسال السجلات داخل هذا الـPost' })));
+            return interaction.update({ content: 'اختر الـPost الموجود داخل الـForum:', components: [new ActionRowBuilder().addComponents(postSelect)] });
+        }
         settings.logChannel = interaction.values[0];
         saveJson(settingsPath, settings);
 
@@ -4577,6 +4603,14 @@ async function handlePromoteInteractions(interaction, context) {
             components: []
         });
         return;
+    }
+
+    if (interaction.isStringSelectMenu() && customId.startsWith('promote_edit_log_post_')) {
+        const settingsPath = path.join(__dirname, '..', 'data', 'promoteSettings.json');
+        const settings = readJson(settingsPath, {});
+        settings.logChannel = interaction.values[0];
+        saveJson(settingsPath, settings);
+        return interaction.update({ content: '✅ تم اختيار الـPost الموجود كسجل للترقيات.', components: [] });
     }
 
     // Handle menu channel selection for editing
@@ -5360,7 +5394,7 @@ async function handleEditLogChannel(interaction, context) {
     const channelSelect = new ChannelSelectMenuBuilder()
         .setCustomId('promote_edit_log_channel_select')
         .setPlaceholder(' اختر روم السجلات الجديدة...')
-        .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.PublicThread, ChannelType.PrivateThread, ChannelType.AnnouncementThread, ChannelType.GuildForum);
 
     const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 
@@ -5374,7 +5408,7 @@ async function handleEditMenuChannel(interaction, context) {
     const channelSelect = new ChannelSelectMenuBuilder()
         .setCustomId('promote_edit_menu_channel_select')
         .setPlaceholder(' اختر روم المنيو الجديدة...')
-        .setChannelTypes(SUPPORTED_PROMOTE_CHANNEL_TYPES);
+        .addChannelTypes(ChannelType.GuildText);
 
     const channelRow = new ActionRowBuilder().addComponents(channelSelect);
 

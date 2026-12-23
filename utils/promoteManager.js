@@ -5,7 +5,7 @@ const path = require('path');
 const colorManager = require('./colorManager');
 const ms = require('ms');
 const { promoteLogPayload } = require('./promoteLogContainer');
-const { getPromotionRoleType } = require('./promotionRoleTypes');
+const { fetchLogDestination, sendLogDestination } = require('./logDestination');
 
 // File paths
 const promoteSettingsPath = path.join(__dirname, '..', 'data', 'promoteSettings.json');
@@ -303,14 +303,11 @@ isBotPromotion(guildId, userId, roleId) {
             // Get highest roles
             const promoterHighestRole = promoterMember.roles.highest;
             const adminRoles = this.getAdminRoles();
-            const targetRoleType = getPromotionRoleType(role);
-            if (!targetRoleType) {
-                return { valid: false, error: 'اسم الرول يجب أن يكون أقل من 3 أحرف للحروف أو أكثر من 3 أحرف للظواهر.' };
-            }
+            const isTargetRoleRank = (role.name || '').length <= 3;
 
             // أعلى رول للعضو من نفس نوع العملية فقط (حرف/ظواهر)
             const targetHighestSameTypeRole = targetMember.roles.cache
-                .filter((memberRole) => adminRoles.includes(memberRole.id) && getPromotionRoleType(memberRole) === targetRoleType)
+                .filter((memberRole) => adminRoles.includes(memberRole.id) && ((memberRole.name || '').length <= 3) === isTargetRoleRank)
                 .sort((a, b) => b.position - a.position)
                 .first();
 
@@ -338,7 +335,7 @@ isBotPromotion(guildId, userId, roleId) {
             if (targetHighestSameTypeRole && role.position <= targetHighestSameTypeRole.position) {
                 return {
                     valid: false,
-                    error: `لا يمكن الترقية: في نفس النوع (${targetRoleType === 'letter' ? 'حرف' : 'ظواهر'}) العضو لديه رول أعلى/مساوٍ للرول المطلوب (الرول المطلوب: **${role.name}** | أعلى رول بنفس النوع: **${targetHighestSameTypeRole.name}**).`
+                    error: `لا يمكن الترقية: في نفس النوع (${isTargetRoleRank ? 'حرف' : 'ظواهر'}) العضو لديه رول أعلى/مساوٍ للرول المطلوب (الرول المطلوب: **${role.name}** | أعلى رول بنفس النوع: **${targetHighestSameTypeRole.name}**).`
                 };
             }
 
@@ -460,11 +457,11 @@ isBotPromotion(guildId, userId, roleId) {
                 if (result.success && (!duration || duration === 'نهائي')) {
                     for (const [oldRoleId, oldRole] of currentAdminRoles) {
                         if (oldRoleId !== targetRoleId && targetMember.roles.cache.has(oldRoleId)) {
-                            const targetRoleType = getPromotionRoleType(targetRole);
-                            const oldRoleType = getPromotionRoleType(oldRole);
+                            const isNewRoleRank = targetRole.name.length <= 2;
+                            const isOldRoleRank = oldRole.name.length <= 2;
 
-                            if (targetRoleType && targetRoleType === oldRoleType) {
-                                await targetMember.roles.remove(oldRoleId, `إزالة الرول القديم (${targetRoleType === 'letter' ? 'حرف' : 'ظواهر'}) بعد الترقية الجماعية: ${reason}`);
+                            if (isNewRoleRank === isOldRoleRank) {
+                                await targetMember.roles.remove(oldRoleId, `إزالة الرول القديم (${isNewRoleRank ? 'حرف' : 'ظواهر'}) بعد الترقية الجماعية: ${reason}`);
                                 console.log(`[Bulk-Smart Logic] تم إزالة ${oldRole.name} من ${targetMember.displayName}`);
                             }
                         }
@@ -588,11 +585,14 @@ isBotPromotion(guildId, userId, roleId) {
                         const newRoleName = role.name;
                         const oldRoleName = oldRole.name;
 
-                        const newRoleType = getPromotionRoleType(newRoleName);
-                        const oldRoleType = getPromotionRoleType(oldRoleName);
+                        // قاعدة الـ 3 أحرف:
+                        // إذا كان الرول الجديد <= 2 أحرف (حرف)، يزيل فقط الرولات اللي <= 2 أحرف
+                        // إذا كان الرول الجديد > 2 أحرف (ظواهر)، يزيل فقط الرولات اللي > 2 أحرف
+                        const isNewRoleRank = newRoleName.length <= 2;
+                        const isOldRoleRank = oldRoleName.length <= 2;
 
-                        if (newRoleType && newRoleType === oldRoleType) {
-                            await targetMember.roles.remove(oldRoleId, `إزالة الرول القديم (${newRoleType === 'letter' ? 'حرف' : 'ظواهر'}) بعد الترقية: ${reason}`);
+                        if (isNewRoleRank === isOldRoleRank) {
+                            await targetMember.roles.remove(oldRoleId, `إزالة الرول القديم (${isNewRoleRank ? 'حرف' : 'ظواهر'}) بعد الترقية: ${reason}`);
                             removedOldRoles.push(`<@&${oldRoleId}>`);
                             console.log(`[Smart Logic] تم إزالة ${oldRoleName} لأن الرول الجديد ${newRoleName} من نفس النوع`);
                         } else {
@@ -1065,7 +1065,7 @@ isBotPromotion(guildId, userId, roleId) {
                 const settings = this.getSettings();
                 if (settings.logChannel) {
                     try {
-                        const logChannel = await guild.channels.fetch(settings.logChannel).catch(() => null);
+                        const logChannel = await fetchLogDestination(this.client, settings.logChannel);
                         if (logChannel) {
                             const logEmbed = colorManager.createEmbed()
                                 .setTitle('✅ **انتهت مدة حظر الترقية - تم الإلغاء التلقائي**')
@@ -1080,7 +1080,7 @@ isBotPromotion(guildId, userId, roleId) {
                                 .setColor('#00ff00')
                                 .setTimestamp();
 
-                            await logChannel.send({ embeds: [logEmbed] });
+                            await sendLogDestination(this.client, settings.logChannel, { embeds: [logEmbed] }, 'سجل الترقيات');
                         }
                     } catch (logError) {
                         console.error('خطأ في إرسال سجل إلغاء الحظر:', logError);
@@ -1213,7 +1213,7 @@ isBotPromotion(guildId, userId, roleId) {
         if (!settings.logChannel) return;
 
         try {
-            const channel = await client.channels.fetch(settings.logChannel).catch(() => null);
+            const channel = await fetchLogDestination(client, settings.logChannel);
             if (!channel) return;
             const logPayload = promoteLogPayload(type, data, guild, client);
 
@@ -1260,9 +1260,9 @@ isBotPromotion(guildId, userId, roleId) {
                 client.bulkPromotionMembers.set(buttonKey, membersData);
 
                 // Components V2 لا يقبل embeds/content مع الحاوية؛ نرسل السجل كـ Container.
-                await channel.send({ ...logPayload, components: [...logPayload.components, buttonRow] });
+                await sendLogDestination(client, settings.logChannel, { ...logPayload, components: [...logPayload.components, buttonRow] }, 'سجل ترقية جماعية');
             } else {
-                await channel.send(logPayload);
+                await sendLogDestination(client, settings.logChannel, logPayload, 'سجل الترقيات');
             }
         } catch (error) {
             console.error(`Error sending promote log (${type}):`, error);
@@ -1691,7 +1691,7 @@ isBotPromotion(guildId, userId, roleId) {
             const settings = this.getSettings();
             if (!settings.logChannel || !this.client) return;
 
-            const logChannel = await this.client.channels.fetch(settings.logChannel).catch(() => null);
+            const logChannel = await fetchLogDestination(this.client, settings.logChannel);
             if (!logChannel) return;
 
             const totalRoles = expiredRoles.length + failedRoles.length;
@@ -1756,7 +1756,7 @@ isBotPromotion(guildId, userId, roleId) {
                 { name: '**فشل**', value: `${failedRoles.length}`, inline: true }
             ]);
 
-            await logChannel.send({ embeds: [logEmbed] });
+            await sendLogDestination(this.client, settings.logChannel, { embeds: [logEmbed] }, 'سجل الترقيات');
 
         } catch (logError) {
             console.error('خطأ في إرسال لوق انتهاء الترقيات الموحد:', logError);
@@ -1769,7 +1769,7 @@ isBotPromotion(guildId, userId, roleId) {
             const settings = this.getSettings();
             if (!settings.logChannel) return;
 
-            const logChannel = await guild.channels.fetch(settings.logChannel).catch(() => null);
+            const logChannel = await fetchLogDestination(this.client, settings.logChannel);
             if (!logChannel) return;
 
             const userId = expiredPromotes[0].userId;
@@ -1805,7 +1805,7 @@ isBotPromotion(guildId, userId, roleId) {
                 { name: '**ملاحظة هامة**', value: 'إذا عاد هذا العضو للسيرفر، لن تعود الترقيات تلقائياً', inline: false }
             ]);
 
-            await logChannel.send({ embeds: [embed] });
+            await sendLogDestination(this.client, settings.logChannel, { embeds: [embed] }, 'سجل الترقيات');
 
             console.log(`انتهت مدة ${expiredPromotes.length} ترقية لعضو خارج السيرفر: ${userId}`);
 
@@ -1872,7 +1872,7 @@ isBotPromotion(guildId, userId, roleId) {
             // Log the removal
             const settings = this.getSettings();
             if (settings.logChannel && this.client) {
-                const logChannel = await this.client.channels.fetch(settings.logChannel);
+                const logChannel = await fetchLogDestination(this.client, settings.logChannel);
                 if (logChannel) {
                     const logEmbed = colorManager.createEmbed()
                         .setTitle('**انتهت مدة الترقية - تم الإزالة التلقائية**')
@@ -1887,7 +1887,7 @@ isBotPromotion(guildId, userId, roleId) {
                         ])
                         .setTimestamp();
 
-                    await logChannel.send({ embeds: [logEmbed] });
+                    await sendLogDestination(this.client, settings.logChannel, { embeds: [logEmbed] }, 'سجل الترقيات');
                 }
             }
 
@@ -2112,7 +2112,7 @@ isBotPromotion(guildId, userId, roleId) {
             const settings = this.getSettings();
             if (!settings.logChannel) return;
 
-            const logChannel = await guild.channels.fetch(settings.logChannel).catch(() => null);
+            const logChannel = await fetchLogDestination(this.client, settings.logChannel);
             if (!logChannel) return;
 
             // إنشاء embed للعضو الخارج
@@ -2155,7 +2155,7 @@ isBotPromotion(guildId, userId, roleId) {
                 inline: false
             }]);
 
-            await logChannel.send({ embeds: [embed] });
+            await sendLogDestination(this.client, settings.logChannel, { embeds: [embed] }, 'سجل الترقيات');
 
             console.log(`انتهت مدة ترقية لعضو خارج السيرفر: ${expiredPromote.userId}`);
 

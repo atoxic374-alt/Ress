@@ -3,7 +3,7 @@ try {
     require('os').setPriority(process.pid, -20);
 } catch (e) {}
 
-const { Client, GatewayIntentBits, Partials, Collection, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, EmbedBuilder, Events, MessageFlags, PermissionsBitField, ChannelType, ComponentType, AuditLogEvent } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, Collection, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, EmbedBuilder, Events, MessageFlags, PermissionsBitField, ChannelType, ComponentType, AuditLogEvent, Options } = require('discord.js');
 const dotenv = require('dotenv');
 dotenv.config();
 const fs = require('fs');
@@ -453,40 +453,23 @@ async function findRoleLinkExecutor(guild, roleId) {
         candidates.push({ entry, source, delta });
     };
 
-    try {
-        const roleUpdateLogs = await guild.fetchAuditLogs({ type: AuditLogEvent.RoleUpdate, limit: 10 }).catch(() => null);
-        for (const entry of roleUpdateLogs?.entries?.values?.() || []) {
-            pushCandidate(entry, 'RoleUpdate', true);
+    const auditSources = [
+        { type: AuditLogEvent.RoleUpdate, source: 'RoleUpdate', strict: true },
+        { type: AuditLogEvent.RoleCreate, source: 'RoleCreate', strict: true },
+        { type: AuditLogEvent.IntegrationCreate, source: 'IntegrationCreate', strict: false },
+        { type: AuditLogEvent.IntegrationUpdate, source: 'IntegrationUpdate', strict: false },
+        { type: AuditLogEvent.WebhookCreate, source: 'WebhookCreate', strict: false }
+    ];
+    // الاستعلامات مستقلة، لذلك تُرسل بالتوازي بدل الانتظار لكل واحد على حدة
+    const auditResults = await Promise.all(auditSources.map(item =>
+        guild.fetchAuditLogs({ type: item.type, limit: 10 }).catch(() => null)
+    ));
+    auditResults.forEach((logs, index) => {
+        const { source, strict } = auditSources[index];
+        for (const entry of logs?.entries?.values?.() || []) {
+            pushCandidate(entry, source, strict);
         }
-    } catch (_) {}
-
-    try {
-        const roleCreateLogs = await guild.fetchAuditLogs({ type: AuditLogEvent.RoleCreate, limit: 10 }).catch(() => null);
-        for (const entry of roleCreateLogs?.entries?.values?.() || []) {
-            pushCandidate(entry, 'RoleCreate', true);
-        }
-    } catch (_) {}
-
-    try {
-        const integrationLogs = await guild.fetchAuditLogs({ type: AuditLogEvent.IntegrationCreate, limit: 10 }).catch(() => null);
-        for (const entry of integrationLogs?.entries?.values?.() || []) {
-            pushCandidate(entry, 'IntegrationCreate', false);
-        }
-    } catch (_) {}
-
-    try {
-        const integrationUpdateLogs = await guild.fetchAuditLogs({ type: AuditLogEvent.IntegrationUpdate, limit: 10 }).catch(() => null);
-        for (const entry of integrationUpdateLogs?.entries?.values?.() || []) {
-            pushCandidate(entry, 'IntegrationUpdate', false);
-        }
-    } catch (_) {}
-
-    try {
-        const webhooksLogs = await guild.fetchAuditLogs({ type: AuditLogEvent.WebhookCreate, limit: 10 }).catch(() => null);
-        for (const entry of webhooksLogs?.entries?.values?.() || []) {
-            pushCandidate(entry, 'WebhookCreate', false);
-        }
-    } catch (_) {}
+    });
 
     if (!candidates.length) return null;
 
@@ -591,10 +574,14 @@ async function hardRecoverRoleFromLink(oldRole, newRole) {
 
         if (!restoredRole) return null;
 
-        await Promise.allSettled(roleMembers.map(async (member) => {
-            await member.roles.add(restoredRole, 'Protection hard-recovery: restore unlinked role').catch(() => null);
-            await member.roles.remove(compromisedRoleId, 'Protection hard-recovery: remove linked role').catch(() => null);
-        }));
+        // دفعات صغيرة: رول كبير قد يضم آلاف الأعضاء، وإطلاق كل الطلبات دفعة واحدة يضغط الذاكرة والـ API
+        const recoveryMembers = [...roleMembers.values()];
+        for (let index = 0; index < recoveryMembers.length; index += 10) {
+            await Promise.allSettled(recoveryMembers.slice(index, index + 10).map(async (member) => {
+                await member.roles.add(restoredRole, 'Protection hard-recovery: restore unlinked role').catch(() => null);
+                await member.roles.remove(compromisedRoleId, 'Protection hard-recovery: remove linked role').catch(() => null);
+            }));
+        }
 
         await newRole.delete('Protection hard-recovery: delete compromised linked role').catch(() => null);
         await restoredRole.setPosition(desiredPosition).catch(() => null);
@@ -663,7 +650,27 @@ async function handleUnauthorizedRoleLink(oldRole, newRole) {
     await notifyGuildOwnerAboutRoleLinkIncident(newRole.guild, activeRole, executor, connectionName, 'طرد', incidentSteps.join('\n'));
 }
 
-async function getRecentRoleUpdateExecutor(guild, targetUserId, roleId, actionType = 'add') {
+const inFlightRoleExecutorLookups = new Map();
+const ROLE_EXECUTOR_RESULT_TTL_MS = 1500;
+
+// يدمج الطلبات المتطابقة المتزامنة في استعلام واحد لسجل التدقيق (يقلل ضغط API) مع كاش قصير جداً للدقة
+function getRecentRoleUpdateExecutor(guild, targetUserId, roleId, actionType = 'add') {
+    if (!guild || !targetUserId || !roleId) return Promise.resolve(null);
+    const key = `${guild.id}:${targetUserId}:${roleId}:${actionType}`;
+    const existing = inFlightRoleExecutorLookups.get(key);
+    if (existing) return existing;
+    const promise = fetchRecentRoleUpdateExecutor(guild, targetUserId, roleId, actionType)
+        .finally(() => {
+            const timer = setTimeout(() => {
+                if (inFlightRoleExecutorLookups.get(key) === promise) inFlightRoleExecutorLookups.delete(key);
+            }, ROLE_EXECUTOR_RESULT_TTL_MS);
+            timer.unref?.();
+        });
+    inFlightRoleExecutorLookups.set(key, promise);
+    return promise;
+}
+
+async function fetchRecentRoleUpdateExecutor(guild, targetUserId, roleId, actionType = 'add') {
     if (!guild || !targetUserId || !roleId) return null;
     try {
         const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 8 }).catch(() => null);
@@ -704,7 +711,7 @@ async function getRecentRoleUpdateExecutor(guild, targetUserId, roleId, actionTy
 
 async function notifyPrivateRoleMemberChange({ member, role, roleEntry, executor, action = 'add' }) {
     if (!member?.user || member.user.bot || !role || !roleEntry) return;
-    const actionText = action === 'remove' ? '**تم ازالتك من رول خاص**' : '**تم اضافتك لرول خاص**';
+    const actionText = action === 'remove' ? '**تمت إزالتك من رول خاص**' : '**تمت إضافتك لرول خاص**';
     const ownerText = roleEntry.ownerId ? `<@${roleEntry.ownerId}>` : '**غير معروف**';
     const byText = executor ? `<@${executor.id}>` : '**غير معروف**';
         const roleName = role?.name || roleEntry?.name || roleEntry?.roleName || `Role (${roleEntry.roleId || role?.id || 'N/A'})`;
@@ -746,15 +753,44 @@ async function sweepBotsFromSpecialRoles(clientInstance) {
         }
     }
 }
+// كاش نصوص ملفات JSON: يتجاوز قراءة القرص إذا لم يتغير الملف (mtime + الحجم).
+// يُعاد دائماً كائن جديد عبر JSON.parse حتى لا تتلوث البيانات المخزنة بتعديلات المستدعي.
+const jsonTextCache = new Map();
+const JSON_TEXT_CACHE_MAX_ENTRIES = 300;
+const JSON_TEXT_CACHE_MAX_CHARS = 2 * 1024 * 1024;
+
+function rememberJsonText(filePath, text, stat) {
+    if (!stat || text.length > JSON_TEXT_CACHE_MAX_CHARS) {
+        jsonTextCache.delete(filePath);
+        return;
+    }
+    if (jsonTextCache.has(filePath)) jsonTextCache.delete(filePath);
+    jsonTextCache.set(filePath, { text, mtimeMs: stat.mtimeMs, size: stat.size });
+    while (jsonTextCache.size > JSON_TEXT_CACHE_MAX_ENTRIES) {
+        jsonTextCache.delete(jsonTextCache.keys().next().value);
+    }
+}
+
 // دالة لقراءة ملف JSON
 function readJSONFile(filePath, defaultValue = {}) {
     try {
-        if (fs.existsSync(filePath)) {
-            const data = fs.readFileSync(filePath, 'utf8');
-            if (!data || data.trim() === '') return defaultValue;
-            return JSON.parse(data);
+        let stat;
+        try {
+            stat = fs.statSync(filePath);
+        } catch (statError) {
+            jsonTextCache.delete(filePath);
+            return defaultValue;
         }
-        return defaultValue;
+        let text;
+        const cached = jsonTextCache.get(filePath);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+            text = cached.text;
+        } else {
+            text = fs.readFileSync(filePath, 'utf8');
+            rememberJsonText(filePath, text, stat);
+        }
+        if (!text || text.trim() === '') return defaultValue;
+        return JSON.parse(text);
     } catch (error) {
         console.error(`خطأ في قراءة ${filePath}:`, error.message);
         // If file is corrupted, return default value
@@ -762,14 +798,37 @@ function readJSONFile(filePath, defaultValue = {}) {
     }
 }
 
+// كتابة آمنة: ملف مؤقت ثم rename حتى لا يتلف الملف عند انقطاع التشغيل، وتخطي الكتابة إذا لم يتغير المحتوى
+function writeTextFileAtomicSync(filePath, text) {
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    try {
+        fs.writeFileSync(tmpPath, text);
+        fs.renameSync(tmpPath, filePath);
+    } catch (error) {
+        try { fs.unlinkSync(tmpPath); } catch (_) {}
+        throw error;
+    }
+}
+
 // دالة لكتابة ملف JSON
 function writeJSONFile(filePath, data) {
     try {
         const serialized = JSON.stringify(data, null, 2);
+        if (serialized === undefined) throw new TypeError('البيانات غير قابلة للتحويل إلى JSON');
         if (filePath === DATA_FILES.botConfig) {
             writeBotConfigFile(filePath, data);
+            jsonTextCache.delete(filePath);
         } else {
-            fs.writeFileSync(filePath, serialized);
+            const cached = jsonTextCache.get(filePath);
+            if (cached && cached.text === serialized) {
+                let stat = null;
+                try { stat = fs.statSync(filePath); } catch (_) {}
+                if (stat && stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) return true;
+            }
+            writeTextFileAtomicSync(filePath, serialized);
+            let stat = null;
+            try { stat = fs.statSync(filePath); } catch (_) {}
+            rememberJsonText(filePath, serialized, stat);
         }
         return true;
     } catch (error) {
@@ -800,7 +859,7 @@ async function updateResponsibilitiesEmbedForGuild(guildId) {
             await respCommand.updateEmbedMessage(client, guildId);
         }
     } catch (error) {
-        console.error('❌ خطأ في تحديث ايمبد المسؤوليات:', error?.message || error);
+        console.error('❌ خطأ في تحديث إيمبد المسؤوليات:', error?.message || error);
     }
 }
 
@@ -1150,9 +1209,33 @@ function buildGatewayIntents() {
   return intents;
 }
 
+// إعدادات الكاش: على سيرفر كبير (25 ألف عضو) كاش الرسائل الافتراضي بلا تنظيف ويكبر مع الوقت.
+// نحدّ عدد الرسائل لكل قناة وننظف القديم دورياً. كاش الأعضاء والرولات والصوت يبقى كما هو لأن النظام يعتمد عليه.
+function buildClientCacheOptions() {
+  try {
+    const presenceEnabled = String(process.env.ENABLE_PRESENCE_INTENT || '').toLowerCase() === 'true';
+    return {
+      makeCache: Options.cacheWithLimits({
+        ...Options.DefaultMakeCacheSettings,
+        MessageManager: 100,
+        ...(presenceEnabled ? {} : { PresenceManager: 0 })
+      }),
+      sweepers: {
+        ...Options.DefaultSweeperSettings,
+        messages: { interval: 900, lifetime: 3600 },
+        threads: { interval: 3600, lifetime: 14400 }
+      }
+    };
+  } catch (error) {
+    console.warn('⚠️ تعذر تطبيق حدود الكاش، سيتم استخدام الإعدادات الافتراضية:', error?.message || error);
+    return {};
+  }
+}
+
 const client = new Client({
   intents: buildGatewayIntents(),
-  partials: [Partials.Channel, Partials.Message, Partials.Reaction]
+  partials: [Partials.Channel, Partials.Message, Partials.Reaction],
+  ...buildClientCacheOptions()
 });
 
 // تعريف client كمتغير عام للوصول من الأنظمة الأخرى
@@ -1842,22 +1925,79 @@ client.on(Events.InviteDelete, (invite) => {
 
 });
 
-    // تتبع دخول الأعضاء (الدعوات وخريطة السيرفر)
-    client.on(Events.GuildMemberAdd, async (member) => {
+// المرحلة 1 من انضمام عضو: تتبع الدعوات + إرسال خريطة السيرفر التلقائية في الخاص
+const inviteTrackingQueues = new Map();
+const inviteFetchBlockedUntil = new Map();
+const INVITE_FETCH_BLOCK_MS = 10 * 60 * 1000;
+const AUTO_MAP_MAX_CONCURRENT = 2;
+const AUTO_MAP_MAX_QUEUED = 200;
+let autoMapActive = 0;
+const autoMapWaiters = [];
+
+// تسلسل تتبع الدعوات لكل سيرفر: كل انضمام يقارن مع لقطة الانضمام السابق (دقة أعلى عند الانضمامات المتزامنة)
+function runInviteTrackingSerialized(guildId, task) {
+    const previous = inviteTrackingQueues.get(guildId) || Promise.resolve();
+    const next = previous.catch(() => {}).then(task);
+    inviteTrackingQueues.set(guildId, next);
+    next.finally(() => {
+        if (inviteTrackingQueues.get(guildId) === next) inviteTrackingQueues.delete(guildId);
+    }).catch(() => {});
+    return next;
+}
+
+// يحد عدد الخرائط التلقائية المولدة بالتزامن (توليد الصور ثقيل عند هجمات الانضمام الجماعي)
+async function acquireAutoMapSlot() {
+    if (autoMapActive < AUTO_MAP_MAX_CONCURRENT) {
+        autoMapActive += 1;
+        return true;
+    }
+    if (autoMapWaiters.length >= AUTO_MAP_MAX_QUEUED) return false;
+    return new Promise(resolve => autoMapWaiters.push(resolve));
+}
+
+function releaseAutoMapSlot() {
+    const nextWaiter = autoMapWaiters.shift();
+    if (nextWaiter) nextWaiter(true);
+    else autoMapActive = Math.max(0, autoMapActive - 1);
+}
+
+async function trackInviteForMember(member) {
+    const oldInvites = guildInvites.get(member.guild.id);
+    const blockedUntil = inviteFetchBlockedUntil.get(member.guild.id) || 0;
+    if (Date.now() < blockedUntil) return null;
+    const me = member.guild.members.me;
+    if (me && !me.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
+        inviteFetchBlockedUntil.set(member.guild.id, Date.now() + INVITE_FETCH_BLOCK_MS);
+        return null;
+    }
+    const newInvites = await member.guild.invites.fetch().catch(() => {
+        // فشل الجلب (غالباً نقص صلاحية): نتوقف عن المحاولة لفترة بدل استدعاء API فاشل مع كل انضمام
+        inviteFetchBlockedUntil.set(member.guild.id, Date.now() + INVITE_FETCH_BLOCK_MS);
+        return null;
+    });
+    return { oldInvites, newInvites };
+}
+
+async function handleMemberJoinInviteAndMap(member) {
         try {
             // 1. تتبع الدعوات
-            const oldInvites = guildInvites.get(member.guild.id);
-            const newInvites = await member.guild.invites.fetch().catch(() => null);
-
-            if (newInvites) {
-                let usedInvite = newInvites.find(inv => {
+            const tracked = await runInviteTrackingSerialized(member.guild.id, async () => {
+                const result = await trackInviteForMember(member);
+                if (!result?.newInvites) return null;
+                const { oldInvites, newInvites } = result;
+                const usedInvite = newInvites.find(inv => {
                     const prevUses = oldInvites?.get(inv.code) || 0;
                     return inv.uses > prevUses;
                 });
-
                 const inviteMap = new Map();
                 newInvites.forEach(inv => inviteMap.set(inv.code, inv.uses));
                 guildInvites.set(member.guild.id, inviteMap);
+                return { usedInvite };
+            });
+            const newInvites = tracked ? true : null;
+
+            if (newInvites) {
+                const usedInvite = tracked.usedInvite;
 
                 if (usedInvite) {
                     member.inviterId = usedInvite.inviter?.id;
@@ -1882,8 +2022,14 @@ client.on(Events.InviteDelete, (invite) => {
                     if (config && config.enabled) {
                         const mapCommand = client.commands.get('map');
                         if (mapCommand) {
-                            const dmChannel = await member.createDM().catch(() => null);
+                            const hasMapSlot = await acquireAutoMapSlot();
+                            if (!hasMapSlot) {
+                                console.warn(`⚠️ طابور الخريطة التلقائية ممتلئ، تم تخطي ${member.user.tag}.`);
+                            }
+                            const dmChannel = hasMapSlot ? await member.createDM().catch(() => null) : null;
+                            if (!dmChannel && hasMapSlot) releaseAutoMapSlot();
                             if (dmChannel) {
+                                try {
                                 const fakeMessage = { 
                                     guild: member.guild, 
                                     channel: dmChannel, 
@@ -1896,15 +2042,18 @@ client.on(Events.InviteDelete, (invite) => {
                                     permissionsFor: () => ({ has: () => true })
                                 };
                                 await mapCommand.execute(fakeMessage, [], { client, BOT_OWNERS, BOT_OWNER_ROLES: process.env.BOT_OWNERS ? process.env.BOT_OWNERS.split(',') : [] }).catch(() => {});
+                                } finally {
+                                    releaseAutoMapSlot();
+                                }
                             }
                         }
                     }
                 }
             }
         } catch (error) {
-            console.error("❌ خطأ في معالج انضمام العضو الموحد:", error);
+            console.error("❌ خطأ في تتبع الدعوات/الخريطة التلقائية:", error);
         }
-    });
+}
 
 // دالة لمزامنة الرولات لجميع المسؤوليات عند التشغيل
 
@@ -2698,17 +2847,24 @@ client.once(Events.ClientReady, async () => {
 
   // مراقب لحالة البوت - كل دقيقة
   let reconnectInProgress = false;
+  let consecutiveNotReadyChecks = 0;
   setInterval(() => {
-    if (client.ws.status !== 0) { // 0 = READY
-      console.log(`⚠️ حالة البوت: ${client.ws.status} - محاولة إعادة الاتصال التلقائي...`);
-      // محاولة إعادة تشغيل اتصال دسكورد
-      if ((client.ws.status === 4 || client.ws.status === 5) && !reconnectInProgress) {
+    if (client.ws.status === 0) { // 0 = READY
+      consecutiveNotReadyChecks = 0;
+      return;
+    }
+    consecutiveNotReadyChecks += 1;
+    {
+      console.log(`⚠️ حالة البوت: ${client.ws.status} - مراقبة الاتصال (${consecutiveNotReadyChecks})...`);
+      // discord.js يعيد الاتصال تلقائياً؛ لا نتدخل إلا إذا بقي الاتصال مقطوعاً (Disconnected) فحصين متتاليين
+      if (client.ws.status === 5 && consecutiveNotReadyChecks >= 2 && !reconnectInProgress) {
           reconnectInProgress = true;
-          console.log('🔄 إعادة تشغيل اتصال دسكورد...');
-          client.destroy();
+          console.log('🔄 محاولة استعادة اتصال دسكورد...');
           setTimeout(async () => {
             try {
-              await client.login(process.env.DISCORD_TOKEN);
+              if (!client.isReady() && client.token) {
+                await client.login(client.token);
+              }
             } catch (error) {
               console.error('❌ فشلت محاولة إعادة الاتصال:', error.message || error);
             } finally {
@@ -2957,7 +3113,6 @@ client.on('messageReactionAdd', async (reaction, user) => {
   try {
     if (!(await prepareReaction(reaction))) return;
     const database = require('./utils/database');
-    await database.initializeDatabase();
     const dbManager = database.getDatabase();
     if (!dbManager?.isInitialized) throw new Error('ACTIVITY_DATABASE_NOT_INITIALIZED');
     const { trackUserActivity } = require('./utils/userStatsCollector');
@@ -3316,7 +3471,6 @@ client.on('messageCreate', async message => {
   if (message.guild) {
     try {
       const database = require('./utils/database');
-      await database.initializeDatabase();
       const dbManager = database.getDatabase();
       if (dbManager && dbManager.isInitialized) {
         const { trackUserActivity } = require('./utils/userStatsCollector');
@@ -3399,8 +3553,8 @@ client.on('messageCreate', async message => {
       setImmediate(async () => {
         try {
           const publicCommands = new Set([
-            'help', 'مساعدة', 'رولي', 'tops', 'توب', 'تفاعلي', 'تواجدي', 'انهاء', 'user',
-            'ستريكي', 'profile', 'id', 'مشاكلي', 'myprofile', 'داوني', 'داوناتي', 'داونات'
+             'منشناتي', 'رولي', 'tops', 'توب', 'تفاعلي', 'تواجدي', 'انهاء', 'user',
+            'ستريكي', 'profile', 'id', 'مشاكلي', 'myprofile', 'داوني', 'فعالية ' ,'تصفير'
           ]);
           const currentAdminRoles = getCachedAdminRoles();
           const cachedMember = message.member;
@@ -3659,7 +3813,7 @@ client.on('messageCreate', async message => {
             channel: message.channel,
             message: message,
             reply: async (options) => {
-              // flags: 64 تعني ephemeral
+              // flags: MessageFlags.Ephemeral تعني ephemeral
               if (options.flags === 64 || options.ephemeral) {
                 // للرسائل الخاصة، أرسلها للمستخدم مباشرة
                 try {
@@ -3761,7 +3915,7 @@ client.on('messageCreate', async message => {
     }
 
     // Commands for everyone (help, tops, تفاعلي, ستريكي, profile, myprofile, داوني)
-    if (commandName === 'رولي' || commandName === 'tops' || commandName === 'توب' || commandName === 'تفاعلي' || commandName === 'تواجدي' || commandName === 'انهاء' || commandName === 'user' || commandName === 'ستريكي' || commandName === 'profile' || commandName === 'id' || commandName === 'مشاكلي' || commandName === 'myprofile' || commandName === 'داوني' || commandName === 'داوناتي' || commandName === 'داونات' || commandName === 'مسؤولياتي') {
+    if (commandName === 'رولي' || commandName === 'tops' || commandName === 'توب' || commandName === 'تفاعلي' || commandName === 'تواجدي' || commandName === 'انهاء' || commandName === 'user' || commandName === 'ستريكي' || commandName === 'profile' || commandName === 'id' || commandName === 'مشاكلي' || commandName === 'myprofile' || commandName === 'داوني' || commandName === 'داوناتي' || commandName === 'منشناتي' || commandName === 'مسؤولياتي') {
       if (commandName === 'مسؤولياتي') {
         const requestedUser = message.mentions.users.first()
           || (args[0] ? await client.users.fetch(String(args[0]).replace(/[<@!>]/g, '')).catch(() => null) : null);
@@ -3785,7 +3939,7 @@ client.on('messageCreate', async message => {
       await command.execute(message, args, { responsibilities, points, scheduleSave, BOT_OWNERS, BOT_OWNER_ROLES, ADMIN_ROLES: CURRENT_ADMIN_ROLES, client, colorManager });
     }
     // Commands for admins and owners (user, مسؤول, اجازه, check, rooms)
-      else if (commandName === 'ترقيه' || commandName === 'list' || commandName === 'حذف' || commandName === 'settings' || commandName === 'problem' || commandName === 'مشكله' || commandName === 'word' || commandName === 'roled' || commandName === 'انشاء' || commandName === 'اجازه' || commandName === 'تصفيه' || commandName === 'مسؤولياتي' || commandName === 'اجازتي' || commandName === 'check' || commandName === 'rooms' || commandName === 'ticket' || commandName === 'تكت' || commandName === 'tclose' || commandName === 'اغلاق' || commandName === 'قفل' || commandName === 'اقفال' || commandName === 'myticket' || commandName === 'نقاطي' || commandName === 'tadd' || commandName === 'اضافه' || commandName === 'اضافة' || commandName === 'إضافة' || commandName === 'tremove' || commandName === 'ازاله' || commandName === 'ازالة' || commandName === 'إزالة' || commandName === 'tchange' || commandName === 'تغيير' || commandName === 'تحويل' || commandName === 'ttop' || commandName === 'نقاط' || commandName === 'tname' || commandName === 'اسم' || commandName === 'تسميه' || commandName === 'تسمية' || commandName === 'remind' || commandName === 'تنبيه' || commandName === 'استدعاء' || commandName === 'points' || commandName === 'tm' || commandName === 'treset' || commandName === 'tmreset' || commandName === 'tblock' || commandName === 'close' || commandName === 'open' || commandName === 'hide' || commandName === 'show' || commandName === 'store' || commandName === 'say' || commandName === 'reply' || commandName === 'قفل' || commandName === 'فتح' || commandName === 'اخفاء' || commandName === 'إخفاء' || commandName === 'اظهار' || commandName === 'إظهار' || commandName === 'ستور' || commandName === 'قول' || commandName === 'رد') {
+      else if (commandName === 'ترقيه' || commandName === 'list' || commandName === 'حذف' || commandName === 'settings' || commandName === 'problem' || commandName === 'مشكله' || commandName === 'word' || commandName === 'roled' || commandName === 'انشاء' || commandName === 'اجازه' || commandName === 'تصفيه' || commandName === 'مسؤولياتي' || commandName === 'اجازتي' || commandName === 'check' || commandName === 'rooms' || commandName === 'ticket' || commandName === 'تكت' || commandName === 'tclose' || commandName === 'اغلاق' || commandName === 'قفل' || commandName === 'اقفال' || commandName === 'myticket' || commandName === 'نقاطي' || commandName === 'tadd' || commandName === 'اضافه' || commandName === 'اضافة' || commandName === 'إضافة' || commandName === 'tremove' || commandName === 'ازاله' || commandName === 'ازالة' || commandName === 'إزالة' || commandName === 'tchange' || commandName === 'تغيير' || commandName === 'تحويل' || commandName === 'ttop' || commandName === 'نقاط' || commandName === 'tname' || commandName === 'اسم' || commandName === 'تسميه' || commandName === 'تسمية' || commandName === 'remind' || commandName === 'تنبيه' || commandName === 'استدعاء' || commandName === 'points' || commandName === 'tm' || commandName === 'treset' || commandName === 'tmreset' || commandName === 'tblock' || commandName === 'close' || commandName === 'mt reset' || commandName === 'منشناتي' || commandName === 'show' || commandName === 'store' || commandName === 'حاله ' || commandName === 'حالتي' || commandName === 'فعالية' || commandName === 'فتح' || commandName === 'اخفاء' || commandName === 'تصفير' || commandName === 'اظهار' || commandName === 'إظهار' || commandName === 'ستور' || commandName === 'قول' || commandName === 'رد') {
       if (commandName === 'مسؤول') {
         console.log(`🔍 التحقق من صلاحيات المستخدم ${message.author.id} لأمر مسؤول:`);
         console.log(`- isOwner: ${isOwner}`);
@@ -3875,8 +4029,16 @@ client.on('guildMemberUpdate', async (oldMember, newMember) => {
         const userId = newMember.id;
         const oldRoles = oldMember.roles.cache;
         const newRoles = newMember.roles.cache;
-        const addedRoles = newRoles.filter(role => !oldRoles.has(role.id));
-        const removedRoles = oldRoles.filter(role => !newRoles.has(role.id));
+        const addedRoles = new Map();
+        const removedRoles = new Map();
+        for (const [roleId, role] of newRoles) {
+            if (!oldRoles.has(roleId)) addedRoles.set(roleId, role);
+        }
+        for (const [roleId, role] of oldRoles) {
+            if (!newRoles.has(roleId)) removedRoles.set(roleId, role);
+        }
+        // أغلب تحديثات العضو (لقب، صورة، تايم أوت...) لا تغيّر الرولات: لا حاجة لباقي الفحوصات الثقيلة
+        if (addedRoles.size === 0 && removedRoles.size === 0) return;
         if (addedRoles.size > 0) {
             const mentionCommand = client.commands.get('mention');
             if (mentionCommand?.handleMemberRoleUpdate) void mentionCommand.handleMemberRoleUpdate(oldMember, newMember, client).catch(error => console.error('[Mention] guildMemberUpdate dispatch failed:', error));
@@ -4223,7 +4385,7 @@ client.on('guildMemberUpdate', async (oldMember, newMember) => {
         const adminApplicationsPath = path.join(__dirname, 'data', 'adminApplications.json');
         if (fs.existsSync(adminApplicationsPath)) {
             try {
-                const adminApps = JSON.parse(fs.readFileSync(adminApplicationsPath, 'utf8'));
+                const adminApps = readJSONFile(adminApplicationsPath, {});
                 const adminRoles = loadAdminRoles();
                 
                 for (const [roleId, role] of addedRoles) {
@@ -4271,7 +4433,7 @@ client.on('guildMemberUpdate', async (oldMember, newMember) => {
         const interactiveRolesPath = path.join(__dirname, 'data', 'interactiveRoles.json');
         if (fs.existsSync(interactiveRolesPath)) {
             try {
-                const interactiveData = JSON.parse(fs.readFileSync(interactiveRolesPath, 'utf8'));
+                const interactiveData = readJSONFile(interactiveRolesPath, {});
                 const interactiveRoles = interactiveData?.settings?.interactiveRoles || [];
                 const pendingRequests = interactiveData?.pendingRequests || {};
                 const pendingExceptionRequests = interactiveData?.pendingExceptionRequests || {};
@@ -4664,15 +4826,10 @@ client.on('guildMemberRemove', async (member) => {
         delete tracker.guilds[member.guild.id].leftAtByUser[member.id];
         saveResponsibilityLeaveTracker(tracker);
 
-        // Handle down system member leave
-        const downManager = require('./utils/downManager');
-        await downManager.handleMemberLeave(member);
-
-        // Handle promotion system member leave
-        await promoteManager.handleMemberLeave(member);
-
-        // Handle vacation system member leave
-        await vacationManager.handleMemberLeave(member);
+        // الأنظمة الثلاثة مستقلة: فشل أحدها لا يمنع تنظيف الرولات الخاصة ولا باقي الخطوات
+        await runIsolatedStep('down-leave', () => downManager.handleMemberLeave(member));
+        await runIsolatedStep('promote-leave', () => promoteManager.handleMemberLeave(member));
+        await runIsolatedStep('vacation-leave', () => vacationManager.handleMemberLeave(member));
 
         // تحديث بيانات الرولات الخاصة عند المغادرة
         const customRoles = getGuildRoles(member.guild.id);
@@ -4699,8 +4856,19 @@ client.on('guildMemberRemove', async (member) => {
     }
 });
 
+// ينفذ خطوة مستقلة داخل معالج الانضمام/المغادرة: فشلها يُسجَّل ولا يمنع تنفيذ باقي الخطوات
+async function runIsolatedStep(label, task) {
+    try {
+        return await task();
+    } catch (error) {
+        console.error(`❌ خطأ في خطوة (${label}):`, error);
+        return undefined;
+    }
+}
+
 // نظام حماية عند العودة - إعادة تطبيق الداون والترقيات ورولات المسؤوليات
-client.on('guildMemberAdd', async (member) => {
+// المرحلة 2 من انضمام عضو: المنشن، البونس، تتبع الخروج، الداون، الترقيات، الإجازات، استعادة رولات المسؤوليات
+async function handleMemberJoinRestore(member) {
     try {
         const mentionCommand = client.commands.get('mention');
         if (mentionCommand?.handleMemberJoin) void mentionCommand.handleMemberJoin(member, client).catch(error => console.error('[Mention] guildMemberAdd dispatch failed:', error));
@@ -4732,15 +4900,10 @@ client.on('guildMemberAdd', async (member) => {
             saveResponsibilityLeaveTracker(tracker);
         }
 
-        // Handle down system member join
-        const downManager = require('./utils/downManager');
-        await downManager.handleMemberJoin(member);
-
-        // Handle promotion system member join
-        await promoteManager.handleMemberJoin(member);
-
-        // Handle vacation system member join
-        await vacationManager.handleMemberJoin(member);
+        // الأنظمة الثلاثة مستقلة: فشل أحدها لا يوقف الباقي ولا استعادة رولات المسؤوليات
+        await runIsolatedStep('down-join', () => downManager.handleMemberJoin(member));
+        await runIsolatedStep('promote-join', () => promoteManager.handleMemberJoin(member));
+        await runIsolatedStep('vacation-join', () => vacationManager.handleMemberJoin(member));
 
         // Handle responsibility roles restoration
         const responsibilities = readJSONFile(DATA_FILES.responsibilities, {});
@@ -4749,12 +4912,12 @@ client.on('guildMemberAdd', async (member) => {
         
         for (const [respName, respData] of Object.entries(responsibilities)) {
             // التحقق من أن العضو مسؤول في هذه المسؤولية
-            if (respData.responsibles && respData.responsibles.includes(userId)) {
+            if (Array.isArray(respData?.responsibles) && respData.responsibles.map(String).includes(String(userId))) {
                 // إعادة جميع رولات المسؤولية
                 if (respData.roles && respData.roles.length > 0) {
                     for (const roleId of respData.roles) {
                         try {
-                            const role = await member.guild.roles.fetch(roleId);
+                            const role = member.guild.roles.cache.get(roleId) || await member.guild.roles.fetch(roleId);
                             if (role && !member.roles.cache.has(roleId)) {
                                 await member.roles.add(role, `إعادة رول المسؤولية عند العودة: ${respName}`);
                                 rolesRestored++;
@@ -4786,6 +4949,19 @@ client.on('guildMemberAdd', async (member) => {
 
     } catch (error) {
         console.error('خطأ في معالج العودة:', error);
+    }
+}
+
+// معالج واحد موحّد لانضمام الأعضاء: المرحلتان تعملان بالتوازي، وفشل إحداهما لا يوقف الأخرى
+client.on(Events.GuildMemberAdd, async (member) => {
+    const results = await Promise.allSettled([
+        handleMemberJoinInviteAndMap(member),
+        handleMemberJoinRestore(member)
+    ]);
+    for (const result of results) {
+        if (result.status === 'rejected') {
+            console.error('❌ خطأ في معالج انضمام العضو الموحد:', result.reason);
+        }
     }
 });
 
@@ -4990,8 +5166,8 @@ async function handleMapOpenInteraction(interaction) {
         console.error('Failed to update open counter button:', e.message);
     }
 
-    const grantMsg = config.open.grantMessage || '✅ تم اعطائك رول الاوبن الان يمكنك رؤيه الرومات.';
-    const removeMsg = config.open.removeMessage || '✅ تم ازالة رول الاوبن ولم يعد بإمكانك رؤية الرومات.';
+    const grantMsg = config.open.grantMessage || '✅ تم إعطاؤك رول الأوبن الآن، يمكنك رؤية الرومات.';
+    const removeMsg = config.open.removeMessage || '✅ تمت إزالة رول الأوبن ولم يعد بإمكانك رؤية الرومات.';
     if (deferredReply) await interaction.editReply({ content: hadRole ? removeMsg : grantMsg }).catch(() => {});
     else await interaction.reply({ content: hadRole ? removeMsg : grantMsg, ephemeral: true }).catch(() => {});
     return true;
@@ -5014,14 +5190,14 @@ client.on('interactionCreate', async (interaction) => {
       const retryId = customId.slice('shortcut_retry_'.length);
       const match = retryId.match(/^([a-f0-9]+)(?:_(\d+))?$/i);
       if (!match) {
-        await interaction.reply({ content: '**انتهت صلاحية هذا الزر. يرجى استخدام الاختصار مرة أخرى.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**انتهت صلاحية هذا الزر. يرجى استخدام الاختصار مرة أخرى.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const [, requestToken, retryOwnerId] = match;
       const requestData = client.shortcutRequests?.get(requestToken);
       const allowedUserId = retryOwnerId || requestData?.requesterId;
       if (!requestData || String(interaction.user.id) !== String(allowedUserId)) {
-        await interaction.reply({ content: '**هذا الزر مخصص فقط للشخص الذي استخدم الاختصار.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**هذا الزر مخصص فقط للشخص الذي استخدم الاختصار.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
 
@@ -5029,14 +5205,14 @@ client.on('interactionCreate', async (interaction) => {
       const prefix = String(responsibility?.mentPrefix || '-');
       const shortcut = String(responsibility?.mentShortcut || '').trim();
       if (!shortcut) {
-        await interaction.reply({ content: '**اختصار هذه المسؤولية غير مضبوط حاليًا.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**اختصار هذه المسؤولية غير مضبوط حاليًا.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
 
       // كل زر/طلب مصدره صالح مرة واحدة فقط؛ يمنع النقر المزدوج من إعادة منشن المسؤولين.
       const retryClaimKey = `${requestToken}:${interaction.user.id}`;
       if (shortcutRetryClaims.has(retryClaimKey)) {
-        await interaction.reply({ content: '**تم استخدام زر إعادة المحاولة لهذا الطلب بالفعل.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**تم استخدام زر إعادة المحاولة لهذا الطلب بالفعل.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       shortcutRetryClaims.set(retryClaimKey, Date.now());
@@ -5846,7 +6022,8 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         console.log(`معالجة تفاعل DM down: ${interaction.customId}`);
         const downCommand = client.commands.get('down');
         if (downCommand && downCommand.handleInteraction) {
-            await downCommand.handleInteraction(interaction, context);
+            const downInteractionContext = typeof context !== 'undefined' ? context : { client, ADMIN_ROLES };
+            await downCommand.handleInteraction(interaction, downInteractionContext);
         }
         return;
     }
@@ -6011,7 +6188,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
     // معالج report تم نقله إلى ملف report.js كمعالج مستقل
 
     if (interaction.isButton() && interaction.customId.startsWith('shortcut_supervisor_call_')) {
-      await interaction.reply({ content: '**تم دمج استدعاء المشرفين داخل زر Call الجديد؛ استخدم الاختصار مرة أخرى.**', flags: 64 }).catch(() => {});
+      await interaction.reply({ content: '**تم دمج استدعاء المشرفين داخل زر Call الجديد؛ استخدم الاختصار مرة أخرى.**', flags: MessageFlags.Ephemeral }).catch(() => {});
       return;
     }
 
@@ -6019,21 +6196,21 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
     if (interaction.isButton() && interaction.customId.startsWith('shortcut_call_')) {
       const { isUserBlocked } = require('./commands/block.js');
       if (isUserBlocked(interaction.user.id)) {
-        await interaction.reply({ content: '**لا يمكنك استخدام هذه الميزة حالياً.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**لا يمكنك استخدام هذه الميزة حالياً.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const requestToken = interaction.customId.slice('shortcut_call_'.length);
       const callData = client.shortcutRequests?.get(requestToken);
       if (!callData || interaction.message?.id !== callData.messageId) {
-        await interaction.reply({ content: '**انتهت صلاحية هذا الزر. يرجى استخدام الاختصار مرة أخرى.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**انتهت صلاحية هذا الزر. يرجى استخدام الاختصار مرة أخرى.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       if (interaction.user.id !== callData.requesterId) {
-        await interaction.reply({ content: '**هذا الزر مخصص فقط للشخص الذي استخدم الاختصار.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**هذا الزر مخصص فقط للشخص الذي استخدم الاختصار.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       if (callData.claimedBy) {
-        await interaction.reply({ content: `**تم استلام هذه المشكلة من قبل <@${callData.claimedBy}>، لذلك تم إيقاف الاستدعاء.**`, flags: 64 }).catch(() => {});
+        await interaction.reply({ content: `**تم استلام هذه المشكلة من قبل <@${callData.claimedBy}>، لذلك تم إيقاف الاستدعاء.**`, flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const menuEmbed = colorManager.createEmbed()
@@ -6044,7 +6221,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         new ButtonBuilder().setCustomId(`shortcut_do_responsibles_${requestToken}`).setLabel('Call Responsibles').setStyle(ButtonStyle.Primary),
         new ButtonBuilder().setCustomId(`shortcut_do_supervisors_${requestToken}`).setLabel('Call Supervisors').setStyle(ButtonStyle.Secondary)
       );
-      await interaction.reply({ embeds: [menuEmbed], components: [menuRow], flags: 64 });
+      await interaction.reply({ embeds: [menuEmbed], components: [menuRow], flags: MessageFlags.Ephemeral });
       return;
     }
 
@@ -6053,16 +6230,16 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
       const requestToken = interaction.customId.slice('shortcut_do_responsibles_'.length);
       const callData = client.shortcutRequests?.get(requestToken);
       if (!callData || interaction.user.id !== callData.requesterId) {
-        await interaction.reply({ content: '**انتهت صلاحية هذا الخيار أو ليس مخصصًا لك.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**انتهت صلاحية هذا الخيار أو ليس مخصصًا لك.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       if (callData.claimedBy) {
-        await interaction.reply({ content: `**تم استلام هذه المشكلة من قبل <@${callData.claimedBy}>، لذلك تم إيقاف الاستدعاء.**`, flags: 64 }).catch(() => {});
+        await interaction.reply({ content: `**تم استلام هذه المشكلة من قبل <@${callData.claimedBy}>، لذلك تم إيقاف الاستدعاء.**`, flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const callCooldownLeft = getShortcutCallCooldown(callData.guildId, interaction.user.id, callData.responsibilityName);
       if (callCooldownLeft > 0) {
-        await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(callCooldownLeft / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: 64 }).catch(() => {});
+        await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(callCooldownLeft / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const modal = new ModalBuilder()
@@ -6078,7 +6255,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
       modal.addComponents(new ActionRowBuilder().addComponents(reasonInput));
       await interaction.showModal(modal).catch(async () => {
         if (!interaction.replied && !interaction.deferred) {
-          await interaction.reply({ content: '❌ حدث خطأ أثناء محاولة فتح النافذة، يرجى المحاولة مرة أخرى.', flags: 64 }).catch(() => {});
+          await interaction.reply({ content: '❌ حدث خطأ أثناء محاولة فتح النافذة، يرجى المحاولة مرة أخرى.', flags: MessageFlags.Ephemeral }).catch(() => {});
         }
       });
       return;
@@ -6088,22 +6265,22 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
     if (interaction.isButton() && interaction.customId.startsWith('shortcut_do_supervisors_')) {
       const { isUserBlocked } = require('./commands/block.js');
       if (isUserBlocked(interaction.user.id)) {
-        await interaction.reply({ content: '**لا يمكنك استخدام هذه الميزة حالياً.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**لا يمكنك استخدام هذه الميزة حالياً.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const requestToken = interaction.customId.slice('shortcut_do_supervisors_'.length);
       const callData = client.shortcutRequests?.get(requestToken);
       if (!callData || interaction.user.id !== callData.requesterId) {
-        await interaction.reply({ content: '**انتهت صلاحية هذا الخيار أو ليس مخصصًا لك.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**انتهت صلاحية هذا الخيار أو ليس مخصصًا لك.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       if (callData.claimedBy) {
-        await interaction.reply({ content: `**تم استلام هذه المشكلة من قبل <@${callData.claimedBy}>، لذلك تم إيقاف الاستدعاء.**`, flags: 64 }).catch(() => {});
+        await interaction.reply({ content: `**تم استلام هذه المشكلة من قبل <@${callData.claimedBy}>، لذلك تم إيقاف الاستدعاء.**`, flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const supervisorCooldownLeft = getShortcutCallCooldown(callData.guildId, interaction.user.id, callData.responsibilityName);
       if (supervisorCooldownLeft > 0) {
-        await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(supervisorCooldownLeft / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: 64 }).catch(() => {});
+        await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(supervisorCooldownLeft / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const { getSupervisors } = require('./utils/responsibilitySupervisors.js');
@@ -6113,7 +6290,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         ...supervisorData.roleIds.map(id => `<@&${id}>`)
       ];
       if (!supervisorMentions.length) {
-        await interaction.reply({ content: `**لا يوجد مشرفين معينين لمسؤولية : ${callData.responsibilityName}**`, flags: 64 }).catch(() => {});
+        await interaction.reply({ content: `**لا يوجد مشرفين معينين لمسؤولية : ${callData.responsibilityName}**`, flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const confirmationEmbed = colorManager.createEmbed()
@@ -6128,7 +6305,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         new ButtonBuilder().setCustomId(confirmId).setLabel('Confirm').setStyle(ButtonStyle.Success),
         new ButtonBuilder().setCustomId(cancelId).setLabel('Cancel').setStyle(ButtonStyle.Danger)
       );
-      const confirmationMessage = await interaction.reply({ embeds: [confirmationEmbed], components: [confirmationRow], flags: 64, fetchReply: true });
+      const confirmationMessage = await interaction.reply({ embeds: [confirmationEmbed], components: [confirmationRow], flags: MessageFlags.Ephemeral, fetchReply: true });
       let supervisorActionLockKey = null;
       let supervisorActionLockAcquired = false;
       let releaseNotificationSlot = null;
@@ -6223,28 +6400,28 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
       if (interaction.replied || interaction.deferred) return;
       const { isUserBlocked } = require('./commands/block.js');
       if (isUserBlocked(interaction.user.id)) {
-        await interaction.reply({ content: '**لا يمكنك استخدام هذه الميزة حالياً.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**لا يمكنك استخدام هذه الميزة حالياً.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const requestToken = interaction.customId.slice('shortcut_call_modal_'.length);
       const callData = client.shortcutRequests?.get(requestToken);
       if (!callData || interaction.user.id !== callData.requesterId) {
-        await interaction.reply({ content: '**انتهت صلاحية هذا النموذج أو ليس مخصصًا لك. يرجى استخدام الاختصار مرة أخرى.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**انتهت صلاحية هذا النموذج أو ليس مخصصًا لك. يرجى استخدام الاختصار مرة أخرى.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       if (callData.claimedBy) {
-        await interaction.reply({ content: `**تم استلام هذه المشكلة من قبل <@${callData.claimedBy}>، لذلك لم يتم إرسال الاستدعاء.**`, flags: 64 }).catch(() => {});
+        await interaction.reply({ content: `**تم استلام هذه المشكلة من قبل <@${callData.claimedBy}>، لذلك لم يتم إرسال الاستدعاء.**`, flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const modalCooldownLeft = getShortcutCallCooldown(callData.guildId, interaction.user.id, callData.responsibilityName);
       if (modalCooldownLeft > 0) {
-        await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(modalCooldownLeft / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: 64 }).catch(() => {});
+        await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(modalCooldownLeft / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const reason = interaction.fields.getTextInputValue('call_reason').trim() || 'غير محدد';
       const responsibleActionLockKey = `${callData.guildId}:${callData.channelId}:${callData.messageId}`;
       if (shortcutActionLocks.has(responsibleActionLockKey)) {
-        await interaction.reply({ content: '**يجري استلام أو معالجة هذه المشكلة الآن؛ لم يتم إرسال الاستدعاء.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**يجري استلام أو معالجة هذه المشكلة الآن؛ لم يتم إرسال الاستدعاء.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       shortcutActionLocks.add(responsibleActionLockKey);
@@ -6253,17 +6430,17 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
       try {
         releaseCallCooldownLock = tryAcquireShortcutCallLock(callData.guildId, interaction.user.id, callData.responsibilityName);
         if (!releaseCallCooldownLock) {
-          await interaction.reply({ content: '**لديك استدعاء آخر قيد المعالجة لهذه المسؤولية؛ لم يتم إرسال استدعاء مكرر.**', flags: 64 }).catch(() => {});
+          await interaction.reply({ content: '**لديك استدعاء آخر قيد المعالجة لهذه المسؤولية؛ لم يتم إرسال استدعاء مكرر.**', flags: MessageFlags.Ephemeral }).catch(() => {});
           return;
         }
         const recheckedCooldown = getShortcutCallCooldown(callData.guildId, interaction.user.id, callData.responsibilityName);
         if (recheckedCooldown > 0) {
-          await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(recheckedCooldown / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: 64 }).catch(() => {});
+          await interaction.reply({ content: `**عليك الانتظار ${Math.ceil(recheckedCooldown / 60000)} دقائق قبل استدعاء المسؤولين أو المشرفين لهذه المسؤولية مرة أخرى.**`, flags: MessageFlags.Ephemeral }).catch(() => {});
           return;
         }
         releaseNotificationSlot = tryAcquireShortcutNotificationSlot();
         if (!releaseNotificationSlot) {
-          await interaction.reply({ content: '**طلبات الاستدعاء كثيرة الآن؛ انتظر قليلًا ثم حاول مرة أخرى.**', flags: 64 }).catch(() => {});
+          await interaction.reply({ content: '**طلبات الاستدعاء كثيرة الآن؛ انتظر قليلًا ثم حاول مرة أخرى.**', flags: MessageFlags.Ephemeral }).catch(() => {});
           return;
         }
         await interaction.deferReply({ ephemeral: true }).catch(() => {});
@@ -6318,18 +6495,18 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
     if (interaction.isButton() && interaction.customId.startsWith('shortcut_take_')) {
       const { isUserBlocked } = require('./commands/block.js');
       if (isUserBlocked(interaction.user.id)) {
-        await interaction.reply({ content: '**لا يمكنك استخدام هذه الميزة حالياً.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**لا يمكنك استخدام هذه الميزة حالياً.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const requestToken = interaction.customId.slice('shortcut_take_'.length);
       const callData = client.shortcutRequests?.get(requestToken);
       if (!callData || interaction.message?.id !== callData.messageId || interaction.channelId !== callData.channelId || interaction.guildId !== callData.guildId) {
-        await interaction.reply({ content: '**انتهت صلاحية زر Take أو بياناته غير مطابقة.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**انتهت صلاحية زر Take أو بياناته غير مطابقة.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       const claimLockKey = `${callData.guildId}:${callData.channelId}:${callData.messageId}`;
       if (shortcutActionLocks.has(claimLockKey)) {
-        await interaction.reply({ content: '**يجري استلام هذه المشكلة الآن؛ انتظر لحظة ثم حدّث الرسالة.**', flags: 64 }).catch(() => {});
+        await interaction.reply({ content: '**يجري استلام هذه المشكلة الآن؛ انتظر لحظة ثم حدّث الرسالة.**', flags: MessageFlags.Ephemeral }).catch(() => {});
         return;
       }
       shortcutActionLocks.add(claimLockKey);
@@ -6466,14 +6643,14 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
       }
 
       if (!responsibilities[responsibilityName]) {
-        return interaction.reply({ content: '**المسؤولية غير موجودة!**', flags: 64 });
+        return interaction.reply({ content: '**المسؤولية غير موجودة!**', flags: MessageFlags.Ephemeral });
       }
 
       const responsibility = responsibilities[responsibilityName];
       const responsibles = responsibility.responsibles || [];
 
       if (responsibles.length === 0) {
-        return interaction.reply({ content: '**لا يوجد مسؤولين معينين لهذه المسؤولية.**', flags: 64 });
+        return interaction.reply({ content: '**لا يوجد مسؤولين معينين لهذه المسؤولية.**', flags: MessageFlags.Ephemeral });
       }
 
       // Get stored image URL for this user
@@ -6509,21 +6686,21 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
           }
         }
 
-        await interaction.reply({ content: `**تم إرسال الطلب لـ ${sentCount} من المسؤولين.**`, flags: 64 });
+        await interaction.reply({ content: `**تم إرسال الطلب لـ ${sentCount} من المسؤولين.**`, flags: MessageFlags.Ephemeral });
       } else {
         // Send to specific user
         try {
           // التحقق من صحة معرف المستخدم المستهدف
           if (!/^\d{17,19}$/.test(target)) {
-            return interaction.reply({ content: '**معرف المستخدم المستهدف غير صحيح.**', flags: 64 });
+            return interaction.reply({ content: '**معرف المستخدم المستهدف غير صحيح.**', flags: MessageFlags.Ephemeral });
           }
 
           const user = await client.users.fetch(target);
           await user.send({ embeds: [embed], components: [buttonRow] });
 
-          await interaction.reply({ content: `**تم إرسال الطلب إلى ${user.username}.**`, flags: 64 });
+          await interaction.reply({ content: `**تم إرسال الطلب إلى ${user.username}.**`, flags: MessageFlags.Ephemeral });
         } catch (error) {
-          await interaction.reply({ content: '**فشل في إرسال الرسالة الخاصة أو المستخدم غير موجود.**', flags: 64 });
+          await interaction.reply({ content: '**فشل في إرسال الرسالة الخاصة أو المستخدم غير موجود.**', flags: MessageFlags.Ephemeral });
         }
       }
 
@@ -6558,19 +6735,19 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         if (selected === 'no_responsibilities') {
           return interaction.reply({
             content: '**لا توجد مسؤوليات معرفة حتى الآن. يرجى إضافة مسؤوليات أولاً.**',
-            flags: 64
+            flags: MessageFlags.Ephemeral
           });
         }
 
         // التأكد من أن الرسالة التي تم الرد عليها هي رسالة الإعدادات
         if (!interaction.message.content.includes('Select a responsibility')) {
-          return interaction.reply({ content: '**هذا ليس تفاعل إعدادات صالح.**', flags: 64 });
+          return interaction.reply({ content: '**هذا ليس تفاعل إعدادات صالح.**', flags: MessageFlags.Ephemeral });
         }
 
         // التحقق من أن المستخدم الذي تفاعل هو نفس المستخدم الذي استدعى أمر setup
         const setupCommand = client.commands.get('setup');
         if (setupCommand && setupCommand.setupInitiatorId !== interaction.user.id) {
-          return interaction.reply({ content: '**ليس لديك الإذن لاستخدام هذا التفاعل.**', flags: 64 });
+          return interaction.reply({ content: '**ليس لديك الإذن لاستخدام هذا التفاعل.**', flags: MessageFlags.Ephemeral });
         }
 
         // قراءة المسؤوليات مباشرة من الملف
@@ -6584,12 +6761,12 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
           currentResponsibilities = JSON.parse(data);
         } catch (error) {
           console.error('Failed to load responsibilities:', error);
-          return interaction.reply({ content: '**خطأ في تحميل المسؤوليات!**', flags: 64 });
+          return interaction.reply({ content: '**خطأ في تحميل المسؤوليات!**', flags: MessageFlags.Ephemeral });
         }
 
         const responsibility = currentResponsibilities[selected];
         if (!responsibility) {
-          return interaction.reply({ content: '**المسؤولية غير موجودة!**', flags: 64 });
+          return interaction.reply({ content: '**المسؤولية غير موجودة!**', flags: MessageFlags.Ephemeral });
         }
 
         const desc = responsibility.description && responsibility.description.toLowerCase() !== 'لا'
@@ -6639,7 +6816,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         if (buttons.length === 0) {
           return interaction.reply({
             content: `**المسؤولية:** __${selected}__\n**الشرح:** *${desc}*\n**لا يوجد مسؤولين معينين لهذه المسؤولية!**`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
           });
         }
 
@@ -6657,7 +6834,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         await interaction.reply({
           embeds: [responseEmbed],
           components: actionRows,
-          flags: 64
+          flags: MessageFlags.Ephemeral
         });
 
         // إنشاء collector للأزرار - persistent
@@ -6767,7 +6944,7 @@ if ((interaction.isButton() || interaction.isModalSubmit() || interaction.isRole
         try {
           await interaction.reply({
             content: '**حدث خطأ أثناء معالجة الطلب.**',
-            flags: 64
+            flags: MessageFlags.Ephemeral
           });
         } catch (replyError) {
           console.error('Failed to send error reply:', replyError);
@@ -7093,18 +7270,27 @@ function formatDuration(milliseconds) {
     return parts.length > 0 ? parts.join(' و ') : 'أقل من ثانية';
 }
 
+let shutdownInProgress = false;
+
 async function gracefulShutdown(signal) {
+    // يمنع تكرار الإغلاق عند وصول أكثر من إشارة
+    if (shutdownInProgress) return;
+    shutdownInProgress = true;
     console.log(`\n🔄 جاري إيقاف البوت بأمان... (${signal})`);
 
+    // مهلة قصوى حتى لا يعلق الإغلاق إذا تعطل الحفظ أو الاتصال
+    const forceExitTimer = setTimeout(() => {
+        console.error('⚠️ انتهت مهلة الإغلاق الآمن، سيتم الإنهاء قسراً.');
+        process.exit(1);
+    }, 15000);
+    forceExitTimer.unref?.();
+
     try {
-        if (global.gc) {
-            console.log('🧹 Triggering garbage collection...');
-            global.gc();
-        }
-        saveData(true);
+        await saveData(true);
         client.destroy();
         process.exit(0);
     } catch (error) {
+        console.error('❌ فشل الإغلاق الآمن:', error);
         process.exit(1);
     }
 }
@@ -7253,7 +7439,17 @@ setInterval(async () => {
     // =================================
     
 
-    client.login(process.env.DISCORD_TOKEN);
+    if (!process.env.DISCORD_TOKEN) {
+        console.error('❌ DISCORD_TOKEN غير موجود في ملف البيئة (.env).');
+        process.exit(1);
+    }
+    client.login(process.env.DISCORD_TOKEN).catch(error => {
+        console.error('❌ فشل تسجيل الدخول إلى ديسكورد:', error?.message || error);
+        process.exit(1);
+    });
 }
 
-startBot();
+startBot().catch(error => {
+    console.error('❌ فشل تشغيل البوت:', error);
+    process.exit(1);
+});

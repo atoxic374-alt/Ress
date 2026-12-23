@@ -11,6 +11,7 @@ const {
     PermissionsBitField
 } = require('discord.js');
 const fs = require('fs');
+const fsp = require('fs/promises');
 const path = require('path');
 const interactionRouter = require('../utils/interactionRouter');
 const colorManager = require('../utils/colorManager');
@@ -23,27 +24,94 @@ const DATA_DIR = getDataDir();
 const DATA_PATH = path.join(DATA_DIR, 'wordTriggers.json');
 const ADMIN_ROLES_PATH = path.join(DATA_DIR, 'adminRoles.json');
 
-function readJson(filePath, fallback) {
+const CACHE_TTL_MS = 10000;
+const PENDING_TTL_MS = 60000;
+
+let wordCache = { data: null, loadedAt: 0 };
+// guildId -> Map<keyword, entry>
+let wordLookupByGuild = new Map();
+let adminRolesCache = { roles: null, loadedAt: 0 };
+let writeQueue = Promise.resolve();
+
+function schedulePendingExpiry(map, key, ttlMs = PENDING_TTL_MS) {
+    const timer = setTimeout(() => map.delete(key), ttlMs);
+    timer.unref?.();
+    return timer;
+}
+
+function parseJsonSafe(raw, fallback) {
+    if (!raw || !String(raw).trim()) return fallback;
     try {
-        if (!fs.existsSync(filePath)) return fallback;
-        const raw = fs.readFileSync(filePath, 'utf8');
-        if (!raw.trim()) return fallback;
         return JSON.parse(raw);
     } catch {
         return fallback;
     }
 }
 
-function writeJson(filePath, data) {
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+function readJsonSync(filePath, fallback) {
+    try {
+        if (!fs.existsSync(filePath)) return fallback;
+        return parseJsonSafe(fs.readFileSync(filePath, 'utf8'), fallback);
+    } catch {
+        return fallback;
+    }
+}
+
+function rebuildWordLookup(data) {
+    const nextLookup = new Map();
+    if (!data || typeof data !== 'object') {
+        wordLookupByGuild = nextLookup;
+        return;
+    }
+    for (const [guildId, guildData] of Object.entries(data)) {
+        const words = Array.isArray(guildData?.words) ? guildData.words : [];
+        const map = new Map();
+        for (const entry of words) {
+            for (const kw of getEntryKeywords(entry)) {
+                if (!map.has(kw)) map.set(kw, entry);
+            }
+        }
+        nextLookup.set(String(guildId), map);
+    }
+    wordLookupByGuild = nextLookup;
 }
 
 function getWordData() {
-    return readJson(DATA_PATH, {});
+    const now = Date.now();
+    if (wordCache.data && (now - wordCache.loadedAt) < CACHE_TTL_MS) {
+        return wordCache.data;
+    }
+    const parsed = readJsonSync(DATA_PATH, {});
+    const safeData = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+    wordCache = { data: safeData, loadedAt: now };
+    rebuildWordLookup(safeData);
+    return safeData;
+}
+
+function setWordCacheData(data) {
+    const safeData = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+    wordCache = { data: safeData, loadedAt: Date.now() };
+    rebuildWordLookup(safeData);
+}
+
+function ensureGuildWordsContainer(guildId) {
+    const all = getWordData();
+    const key = String(guildId);
+    if (!all[key] || typeof all[key] !== 'object') {
+        all[key] = { words: [] };
+    } else if (!Array.isArray(all[key].words)) {
+        all[key].words = [];
+    }
+    return { all, guildData: all[key] };
 }
 
 function saveWordData(data) {
-    writeJson(DATA_PATH, data);
+    setWordCacheData(data);
+    const payload = JSON.stringify(wordCache.data, null, 2);
+    writeQueue = writeQueue
+        .catch(() => {})
+        .then(() => fsp.writeFile(DATA_PATH, payload, 'utf8'))
+        .catch(err => console.error('❌ خطأ في حفظ wordTriggers.json:', err?.message || err));
 }
 
 function buildWordActionRow() {
@@ -95,6 +163,7 @@ function parseKeywordsInput(input) {
 }
 
 function getEntryKeywords(entry) {
+    if (!entry) return [];
     if (Array.isArray(entry.keywords) && entry.keywords.length > 0) {
         return [...new Set(entry.keywords.map(normalizeWord).filter(Boolean))];
     }
@@ -103,15 +172,19 @@ function getEntryKeywords(entry) {
 }
 
 function getAdminRoles() {
-    const roles = readJson(ADMIN_ROLES_PATH, []);
-    if (!Array.isArray(roles)) return [];
-
-    // adminRoles.json is the single source of truth for the Word admin mode.
-    // Normalize legacy/mixed values so comparisons cannot silently fail.
-    return [...new Set(roles
-        .map(role => typeof role === 'object' ? role?.id : role)
-        .map(role => String(role || '').trim())
-        .filter(Boolean))];
+    const now = Date.now();
+    if (adminRolesCache.roles && (now - adminRolesCache.loadedAt) < CACHE_TTL_MS) {
+        return adminRolesCache.roles;
+    }
+    const roles = readJsonSync(ADMIN_ROLES_PATH, []);
+    const normalized = !Array.isArray(roles)
+        ? []
+        : [...new Set(roles
+            .map(role => typeof role === 'object' ? role?.id : role)
+            .map(role => String(role || '').trim())
+            .filter(Boolean))];
+    adminRolesCache = { roles: normalized, loadedAt: now };
+    return normalized;
 }
 
 function isBotOwner(userId, BOT_OWNERS = []) {
@@ -139,13 +212,12 @@ function getAllowedRoleIds(entry) {
 function canUseWord(member, entry, _BOT_OWNERS = []) {
     if (!member || !entry) return false;
 
-    const memberRoleIds = new Set(member.roles?.cache?.keys?.() || []);
+    const memberRoleIds = member.roles?.cache;
+    if (!memberRoleIds) return false;
 
     if (entry.allowedMode === 'admin') {
         const adminRoles = getAdminRoles();
         if (adminRoles.length === 0) return false;
-        // Do not treat Discord Administrator permission or bot ownership as a
-        // bypass: all Word administration must come from adminRoles.json.
         return adminRoles.some(roleId => memberRoleIds.has(roleId));
     }
 
@@ -178,11 +250,7 @@ function findClosestRole(guild, rawInput) {
             const roleCompact = roleName.replace(/\s+/g, '');
             return roleName.includes(normalized) || roleCompact.includes(compactNormalized);
         })
-        .sort((a, b) => {
-            const aLen = normalizeRoleName(a.name).length;
-            const bLen = normalizeRoleName(b.name).length;
-            return aLen - bLen;
-        })
+        .sort((a, b) => normalizeRoleName(a.name).length - normalizeRoleName(b.name).length)
         .first() || null;
 }
 
@@ -250,19 +318,16 @@ function ensureSafeTargetRole(interaction, role) {
 }
 
 function upsertWord(guildId, wordEntry) {
-    const all = getWordData();
-    if (!all[guildId]) all[guildId] = { words: [] };
-    if (!Array.isArray(all[guildId].words)) all[guildId].words = [];
-
+    const { all, guildData } = ensureGuildWordsContainer(guildId);
     const incomingKeywords = getEntryKeywords(wordEntry);
-    const idx = all[guildId].words.findIndex(w => {
+    const idx = guildData.words.findIndex(w => {
         const existingKeywords = getEntryKeywords(w);
         return incomingKeywords.some(k => existingKeywords.includes(k));
     });
     if (idx >= 0) {
-        all[guildId].words[idx] = { ...all[guildId].words[idx], ...wordEntry };
+        guildData.words[idx] = { ...guildData.words[idx], ...wordEntry };
     } else {
-        all[guildId].words.push(wordEntry);
+        guildData.words.push(wordEntry);
     }
 
     saveWordData(all);
@@ -279,15 +344,11 @@ function buildWordPreview(entry, guild) {
         .setTitle('**Saved word**')
         .setThumbnail(guild.iconURL({ size: 256 }) || null)
         .setDescription([
-        ` ** `,
+            ' ** ',
             `• الكلمات : ${keywordsText}`,
-
             `• الرولات المستهدفة : ${getTargetRoleIds(entry).map(id => guild.roles.cache.get(id)?.toString() || `<@&${id}>`).join(' , ') || '—'}`,
-
             `• رسالة بدون صلاحية : ${entry.noPermMessage || ' رياكشن '}`,
-
             `• رسالة مع صلاحية : ${entry.hasPermMessage || 'رياكشن '}`,
-
             `• الرولات المسموح لها : ${allowedText}**`
         ].join('\n'));
 }
@@ -307,7 +368,7 @@ function buildWordSystemEmbed(guild) {
                 : `${allowedRoleIds.length} رول`;
 
             return [
-                `**`,
+                '**',
                 `• #${index + 1}`,
                 `• Prefix : ${prefixes}`,
                 `• Roles : ${getTargetRoleIds(entry).map(id => guild.roles.cache.get(id)?.toString() || `<@&${id}>`).join(' , ') || '—'}`,
@@ -376,43 +437,59 @@ function buildWordTargetMenu(customId, roles, targetMember, page = 0) {
 }
 
 async function getTargetRolesForMessage(message, entry) {
-    const roles = await Promise.all(getTargetRoleIds(entry).map(async id => {
-        return message.guild.roles.cache.get(id) || await message.guild.roles.fetch(id).catch(() => null);
+    const roleIds = getTargetRoleIds(entry);
+    if (roleIds.length === 0) return [];
+
+    const roles = await Promise.all(roleIds.map(async id => {
+        const cached = message.guild.roles.cache.get(id);
+        if (cached) return cached;
+        return await message.guild.roles.fetch(id).catch(() => null);
     }));
     return roles.filter(Boolean);
 }
 
 async function applyWordRoleAction(message, targetMember, roleId, entry) {
-    const role = message.guild.roles.cache.get(String(roleId));
+    const role = message.guild.roles.cache.get(String(roleId))
+        || await message.guild.roles.fetch(String(roleId)).catch(() => null);
+
     if (!role) {
-        await message.react('<:emoji_44:1481252878604697692>').catch(() => {});
+        void message.react('<:emoji_44:1481252878604697692>').catch(() => {});
         return;
     }
     if (role.managed) {
-        await message.reply('❌ **هذا الرول مُدار من Discord ولا يمكن إضافته أو إزالته يدويًا.**').catch(() => {});
-        await message.react('<:emoji_44:1481252878604697692>').catch(() => {});
+        void Promise.allSettled([
+            message.reply('❌ **هذا الرول مُدار من Discord ولا يمكن إضافته أو إزالته يدويًا.**'),
+            message.react('<:emoji_44:1481252878604697692>')
+        ]);
         return;
     }
     const botMember = message.guild.members.me;
     if (!botMember || role.position >= botMember.roles.highest.position) {
-        await message.reply('❌ **لا يستطيع البوت التعامل مع هذا الرول لأنه أعلى أو يساوي أعلى رول لديه.**').catch(() => {});
-        await message.react('<:emoji_44:1481252878604697692>').catch(() => {});
+        void Promise.allSettled([
+            message.reply('❌ **لا يستطيع البوت التعامل مع هذا الرول لأنه أعلى أو يساوي أعلى رول لديه.**'),
+            message.react('<:emoji_44:1481252878604697692>')
+        ]);
         return;
     }
+
     const hasRole = targetMember.roles.cache.has(role.id);
     const action = hasRole ? 'remove' : 'add';
-    const result = action === 'remove'
+    const ok = action === 'remove'
         ? await targetMember.roles.remove(role.id).then(() => true).catch(() => false)
         : await targetMember.roles.add(role.id).then(() => true).catch(() => false);
-    if (!result) {
-        await message.reply(`❌ **فشل ${action === 'remove' ? 'إزالة' : 'إضافة'} الرول للهدف (تحقق من صلاحيات البوت وترتيب الرول).**`).catch(() => {});
-        await message.react('<:emoji_44:1481252878604697692>').catch(() => {});
+
+    if (!ok) {
+        void Promise.allSettled([
+            message.reply(`❌ **فشل ${action === 'remove' ? 'إزالة' : 'إضافة'} الرول للهدف (تحقق من صلاحيات البوت وترتيب الرول).**`),
+            message.react('<:emoji_44:1481252878604697692>')
+        ]);
         return;
     }
+
     if (action === 'add' && entry?.hasPermMessage) {
-        await message.reply(entry.hasPermMessage).catch(() => {});
+        void message.reply(entry.hasPermMessage).catch(() => {});
     } else {
-        await message.react(action === 'remove' ? '<:emoji_42:1481252567227826388>' : '<:emoji_43:1481252608361365701>').catch(() => {});
+        void message.react(action === 'remove' ? '<:emoji_42:1481252567227826388>' : '<:emoji_43:1481252608361365701>').catch(() => {});
     }
 }
 
@@ -458,10 +535,8 @@ async function promptAllowedRolesByMessage(interaction) {
     }
 
     const response = collected.first();
-    await interaction.guild.roles.fetch().catch(() => null);
     const parsed = parseRolesFromMessage(interaction.guild, response.content);
-
-    await response.delete().catch(() => {});
+    void response.delete().catch(() => {});
 
     if (!parsed.ok) return { ok: false, error: parsed.error };
     return { ok: true, ...parsed };
@@ -482,7 +557,9 @@ async function handleInteraction(interaction, context) {
     const { BOT_OWNERS } = context;
     if (!interaction.guild) return false;
 
-    const isWordUsageSelection = (interaction.isStringSelectMenu() && interaction.customId.startsWith('word_apply_role:')) || (interaction.isButton() && interaction.customId.startsWith('word_apply_page:'));
+    const isWordUsageSelection = (interaction.isStringSelectMenu() && interaction.customId.startsWith('word_apply_role:'))
+        || (interaction.isButton() && interaction.customId.startsWith('word_apply_page:'));
+
     if (!isWordUsageSelection && !isBotOwner(interaction.user.id, BOT_OWNERS)) {
         await interaction.reply({ content: '❌ **أمر word مخصص فقط لأونر البوت.**', flags: MessageFlags.Ephemeral });
         return true;
@@ -513,9 +590,6 @@ async function handleInteraction(interaction, context) {
             await interaction.reply({ content: '❌ **الرول المختار غير متاح لهذه الكلمة.**', flags: MessageFlags.Ephemeral });
             return true;
         }
-        // Re-check the invoker's current role before applying the action. This
-        // prevents a stale menu from bypassing a role that was removed after
-        // the original message was sent.
         const currentMember = interaction.member || await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
         if (!canUseWord(currentMember, pending.entry, BOT_OWNERS)) {
             pendingWordActions.delete(actionKey);
@@ -571,6 +645,7 @@ async function handleInteraction(interaction, context) {
 
         const pendingKey = `${interaction.guild.id}:${interaction.user.id}:${Date.now()}`;
         pendingRoleSelections.set(pendingKey, { panelMessageId, keywords, noPermMessage, hasPermMessage });
+        schedulePendingExpiry(pendingRoleSelections, pendingKey);
         await interaction.reply({
             content: '✅ **تم حفظ بيانات الكلمة. اختر الآن رولًا أو أكثر ليتم التبديل عليها عند استخدام الكلمة.**',
             components: [buildTargetRoleSelect(`word_target_roles_create:${pendingKey}`)],
@@ -636,10 +711,8 @@ async function handleInteraction(interaction, context) {
             await interaction.reply({ content: '❌ **اكتب الكلمة التي تريد حذفها.**', flags: MessageFlags.Ephemeral });
             return true;
         }
-        const all = getWordData();
-        const guildData = all[interaction.guild.id];
-
-        if (!guildData || !Array.isArray(guildData.words)) {
+        const { all, guildData } = ensureGuildWordsContainer(interaction.guild.id);
+        if (guildData.words.length === 0) {
             await interaction.reply({ content: '❌ **لا يوجد كلمات محفوظة.**', flags: MessageFlags.Ephemeral });
             return true;
         }
@@ -677,10 +750,8 @@ async function handleInteraction(interaction, context) {
             await interaction.reply({ content: '❌ **اكتب الكلمة الحالية التي تريد تعديلها.**', flags: MessageFlags.Ephemeral });
             return true;
         }
-        const all = getWordData();
-        const guildData = all[interaction.guild.id];
-
-        if (!guildData || !Array.isArray(guildData.words)) {
+        const { all, guildData } = ensureGuildWordsContainer(interaction.guild.id);
+        if (guildData.words.length === 0) {
             await interaction.reply({ content: '❌ **لا يوجد كلمات محفوظة.**', flags: MessageFlags.Ephemeral });
             return true;
         }
@@ -717,11 +788,12 @@ async function handleInteraction(interaction, context) {
 
         if (newNoPerm) existing.noPermMessage = newNoPerm;
         if (newHasPerm) existing.hasPermMessage = newHasPerm;
-
         existing.updatedAt = Date.now();
+        rebuildWordLookup(all);
 
         const pendingKey = `${interaction.guild.id}:${interaction.user.id}:${Date.now()}`;
         pendingRoleSelections.set(pendingKey, { panelMessageId, existing, all });
+        schedulePendingExpiry(pendingRoleSelections, pendingKey);
         await interaction.reply({
             content: '✅ **تم تطبيق تعديلات النص. اختر الآن رولًا أو أكثر للكلمة.**',
             embeds: [buildWordPreview(existing, interaction.guild)],
@@ -756,27 +828,26 @@ async function handleInteraction(interaction, context) {
         }).catch(() => null);
 
         if (!collected || !collected.first()) {
+            saveWordData(pending.all);
             await interaction.editReply({
                 content: '⚠️ **انتهى الوقت، تم حفظ التعديلات الأخرى بدون تغيير رولات الاستخدام.**',
                 embeds: [buildWordPreview(pending.existing, interaction.guild)]
             });
-            saveWordData(pending.all);
             return true;
         }
 
         const response = collected.first();
         const content = response.content.trim();
-        await response.delete().catch(() => {});
+        void response.delete().catch(() => {});
 
         if (content !== '-') {
-            await interaction.guild.roles.fetch().catch(() => null);
             const parsedAllowed = parseRolesFromMessage(interaction.guild, content);
             if (!parsedAllowed.ok) {
+                saveWordData(pending.all);
                 await interaction.editReply({
                     content: `${parsedAllowed.error}\n**تم حفظ بقية التعديلات بدون تحديث رولات الاستخدام.**`,
                     embeds: [buildWordPreview(pending.existing, interaction.guild)]
                 });
-                saveWordData(pending.all);
                 return true;
             }
             pending.existing.allowedMode = parsedAllowed.mode;
@@ -793,68 +864,83 @@ async function handleInteraction(interaction, context) {
 }
 
 async function resolveTargetMember(message) {
-    if (message.mentions.members?.first()) return message.mentions.members.first();
-
-    if (message.reference?.messageId) {
-        const refMessage = await message.channel.messages.fetch(message.reference.messageId).catch(() => null);
-        if (refMessage?.member) return refMessage.member;
-    }
+    const mentioned = message.mentions.members?.first();
+    if (mentioned) return mentioned;
 
     const idMatch = message.content.match(/\b(\d{16,20})\b/);
-    if (idMatch) return message.guild.members.fetch(idMatch[1]).catch(() => null);
+    if (idMatch) {
+        const targetId = idMatch[1];
+        const cached = message.guild.members.cache.get(targetId);
+        if (cached) return cached;
+        return await message.guild.members.fetch(targetId).catch(() => null);
+    }
+
+    if (message.reference?.messageId) {
+        const refMessage = message.channel.messages.cache.get(message.reference.messageId)
+            || await message.channel.messages.fetch(message.reference.messageId).catch(() => null);
+        if (refMessage?.member) return refMessage.member;
+        if (refMessage?.author?.id) {
+            return message.guild.members.cache.get(refMessage.author.id)
+                || await message.guild.members.fetch(refMessage.author.id).catch(() => null);
+        }
+    }
 
     return null;
 }
 
 function extractInvokedWord(content) {
-    const trimmed = normalizeWord(content);
+    if (!content) return '';
+    const trimmed = String(content).trim();
     if (!trimmed) return '';
-    return trimmed.split(/\s+/)[0] || '';
+    const firstToken = trimmed.split(/\s+/)[0] || '';
+    return firstToken.toLowerCase();
 }
 
-function findInvokedEntry(entries, content) {
+function findInvokedEntry(guildId, content) {
     const invokedWord = extractInvokedWord(content);
     if (!invokedWord) return null;
 
-    return entries.find(entry => getEntryKeywords(entry).includes(invokedWord)) || null;
+    getWordData();
+    const guildMap = wordLookupByGuild.get(String(guildId));
+    if (!guildMap || guildMap.size === 0) return null;
+    return guildMap.get(invokedWord) || null;
 }
 
 async function handleMessage(message, context) {
     if (!message.guild || message.author.bot) return false;
 
-    const all = getWordData();
-    const guildData = all[message.guild.id];
-    if (!guildData || !Array.isArray(guildData.words) || guildData.words.length === 0) return false;
-
-    const entry = findInvokedEntry(guildData.words, message.content);
+    const entry = findInvokedEntry(message.guild.id, message.content);
     if (!entry) return false;
 
-    const member = message.member;
-    const allowed = canUseWord(member, entry, context.BOT_OWNERS || []);
+    const member = message.member
+        || message.guild.members.cache.get(message.author.id)
+        || await message.guild.members.fetch(message.author.id).catch(() => null);
 
-    if (!allowed) {
+    if (!canUseWord(member, entry, context.BOT_OWNERS || [])) {
         if (entry.noPermMessage) {
-            await message.reply(entry.noPermMessage).catch(() => {});
+            void message.reply(entry.noPermMessage).catch(() => {});
         } else {
-            await message.react('<:emoji_44:1481252878604697692>').catch(() => {});
+            void message.react('<:emoji_44:1481252878604697692>').catch(() => {});
         }
         return true;
     }
 
     const targetMember = await resolveTargetMember(message);
     if (!targetMember) {
-        await message.react('<:emoji_44:1481252878604697692>').catch(() => {});
+        void message.react('<:emoji_44:1481252878604697692>').catch(() => {});
         return true;
     }
-    await message.guild.roles.fetch().catch(() => null);
+
     const targetRoles = await getTargetRolesForMessage(message, entry);
     if (targetRoles.length === 0) {
-        await message.react('<:emoji_44:1481252878604697692>').catch(() => {});
+        void message.react('<:emoji_44:1481252878604697692>').catch(() => {});
         return true;
     }
-    const missingRoleIds = getTargetRoleIds(entry).filter(id => !targetRoles.some(role => role.id === id));
-    if (missingRoleIds.length > 0) {
-        await message.reply(`❌ **تعذر العثور على ${missingRoleIds.length} من الرولات المحفوظة لهذه الكلمة. أعد تعديل الكلمة واختر الرولات من جديد.**`).catch(() => {});
+
+    const targetRoleIds = getTargetRoleIds(entry);
+    if (targetRoles.length < targetRoleIds.length) {
+        const missingCount = targetRoleIds.length - targetRoles.length;
+        void message.reply(`❌ **تعذر العثور على ${missingCount} من الرولات المحفوظة لهذه الكلمة. أعد تعديل الكلمة واختر الرولات من جديد.**`).catch(() => {});
         return true;
     }
 
@@ -865,8 +951,7 @@ async function handleMessage(message, context) {
 
     const actionKey = `${message.id}:${message.author.id}:${Date.now()}`;
     pendingWordActions.set(actionKey, { message, targetMember, targetRoles, entry, authorId: message.author.id });
-    const timeout = setTimeout(() => pendingWordActions.delete(actionKey), 60000);
-    timeout.unref?.();
+    schedulePendingExpiry(pendingWordActions, actionKey);
     await message.reply({
         content: '**Choose One of roles**',
         components: buildWordTargetMenu(`word_apply_role:${actionKey}`, targetRoles, targetMember, 0)
@@ -893,7 +978,6 @@ module.exports = {
     handleInteraction,
     handleMessage,
     registerInteractionHandler,
-    // Exported for regression tests and for other internal permission checks.
     canUseWord,
     getAdminRoles,
     getAllowedRoleIds

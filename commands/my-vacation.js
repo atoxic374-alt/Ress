@@ -416,8 +416,8 @@ async function handleInteraction(interaction, context) {
                 if (sourceMessageId && sourceMessageId !== 'unknown' && interaction.channel) {
                     const originalMessage = await interaction.channel.messages.fetch(sourceMessageId).catch(() => null);
                     if (originalMessage) {
-                        // Update only the components; reserializing a legacy embed can fail Discord validation.
-                        await originalMessage.edit({ components: [disabledRowOriginal] }).catch(err => console.error('Failed to edit original message:', err));
+                        const originalEmbed = originalMessage.embeds[0];
+                        await originalMessage.edit({ embeds: [originalEmbed], components: [disabledRowOriginal] }).catch(err => console.error('Failed to edit original message:', err));
                     }
                 }
             } catch (error) {
@@ -518,7 +518,12 @@ async function handleInteraction(interaction, context) {
         await interaction.deferReply({ ephemeral: true }).catch(() => {});
 
         const vacations = readJson(path.join(__dirname, '..', 'data', 'vacations.json'));
-        const terminationRequest = vacations.pendingTermination?.[userId];
+        // The active vacation is the source of truth for saved roles. Recover the
+        // pending request if another update/process dropped the queue entry.
+        const terminationRequest = vacations.pendingTermination?.[userId] ||
+            (vacations.active?.[userId]
+                ? { ...vacations.active[userId], requestedBy: userId }
+                : null);
 
         if (!terminationRequest) {
             return interaction.editReply({ 
@@ -534,7 +539,13 @@ async function handleInteraction(interaction, context) {
         if (action === 'approve') {
             try {
                 // إنهاء الإجازة واستعادة الرولات فعلياً
-                const result = await vacationManager.endVacation(interaction.guild, client, userId, 'تمت الموافقة على الإنهاء المبكر من الإدارة.');
+                const result = await vacationManager.endVacation(
+                    interaction.guild,
+                    client,
+                    userId,
+                    'تمت الموافقة على الإنهاء المبكر من الإدارة.',
+                    { notifyAdmins: false }
+                );
                 
                 if (result.success) {
                     // إزالة طلب الإنهاء من قائمة الانتظار (endVacation تحذف الإجازة النشطة)
@@ -544,22 +555,39 @@ async function handleInteraction(interaction, context) {
                     }
                     vacationManager.saveVacations(currentVacations);
 
-                    const successContainer = createDecisionContainer({
-                        approved: true,
-                        title: '✅ Vacation Ended',
-                        targetMember: requestedMember,
-                        targetUserId: userId,
-                        actorId: interaction.user.id,
-                        guild: interaction.guild,
-                        details: [
-                            '**Action :** Early vacation termination approved',
-                            `**End Date :** ${new Date().toLocaleString('en-US', { timeZone: 'Asia/Riyadh' })}`,
-                            `**Reason :** ${terminationRequest.reason || 'Not specified'}`
+                    const decisionTimestamp = Math.floor(Date.now() / 1000);
+                    const decisionContainer = createVacationActionContainer({
+                        title: '✅ تمت الموافقة على إنهاء الإجازة',
+                        member: requestedMember,
+                        lines: [
+                            '**الحالة:** تم قبول طلب الإنهاء المبكر وإنهاء الإجازة.',
+                            `**مقدم الطلب:** <@${userId}>`,
+                            `**تمت الموافقة بواسطة:** <@${interaction.user.id}>`,
+                            `**السبب الأصلي:** ${terminationRequest.reason || 'غير محدد'}`,
+                            `**الرولات المحفوظة:** ${terminationRequest.removedRoles?.map(roleId => `<@&${roleId}>`).join(' ') || 'لا توجد'}`,
+                            `**وقت القرار:** <t:${decisionTimestamp}:f>`
                         ],
                         footer: 'Vacation System • Early Termination Approved'
                     });
 
-                    await interaction.editReply(decisionPayload(successContainer));
+                    if (interaction.message) {
+                        const disabledRow = new ActionRowBuilder().addComponents(
+                            new ButtonBuilder()
+                                .setCustomId(`vac_approve_termination_${userId}`)
+                                .setLabel('تمت الموافقة')
+                                .setStyle(ButtonStyle.Success)
+                                .setDisabled(true),
+                            new ButtonBuilder()
+                                .setCustomId(`vac_reject_termination_${userId}`)
+                                .setLabel('رفض')
+                                .setStyle(ButtonStyle.Danger)
+                                .setDisabled(true)
+                        );
+                        await interaction.message.edit({ components: [decisionContainer, disabledRow] }).catch(error => {
+                            console.error('تعذر تحديث رسالة طلب الإنهاء بعد الموافقة:', error);
+                        });
+                    }
+                    await interaction.editReply({ content: '✅ تمت الموافقة على طلب الإنهاء وتم تحديث بطاقة الطلب الأصلية.' });
 
                     if (requestedUser) {
                         const dmContainer = createDecisionContainer({
@@ -577,19 +605,6 @@ async function handleInteraction(interaction, context) {
                         });
                         await requestedUser.send(decisionPayload(dmContainer)).catch(() => {});
                     }
-                  
-        
-                    if (interaction.message) {
-                        const disabledRow = new ActionRowBuilder().addComponents(
-                            new ButtonBuilder()
-                                .setCustomId(`vac_approve_termination_${userId}`)
-                            .setLabel ("Aprroved.")
-                                .setStyle(ButtonStyle.Success)
-                                  .setEmoji("<:emoji_42:1430334150057001042>")
-                                .setDisabled(true),
-);
-                        await interaction.message.edit({ components: [successContainer, disabledRow] }).catch(() => {});
-                    }
                 } else {
                     await interaction.editReply({ content: `❌ فشل في إنهاء الإجازة: ${result.message}` });
                 }
@@ -606,8 +621,27 @@ async function handleInteraction(interaction, context) {
         const sourceMessageId = parts[5];
         const reason = interaction.fields.getTextInputValue('reject_reason');
 
+        // Acknowledge the modal before REST lookups or message edits can exceed
+        // Discord's interaction response deadline.
+        await interaction.deferReply({ ephemeral: true });
+
+        const vacationSettings = vacationManager.getSettings();
+        const isAuthorizedApprover = await vacationManager.isUserAuthorizedApprover(
+            interaction.user.id,
+            interaction.guild,
+            vacationSettings,
+            BOT_OWNERS
+        );
+        if (!isAuthorizedApprover) {
+            return interaction.editReply({ content: '❌ ليس لديك صلاحية رفض طلب إنهاء الإجازة.' });
+        }
+
         const vacations = readJson(path.join(__dirname, '..', 'data', 'vacations.json'));
-        const settings = vacationManager.getSettings();
+        const terminationRequest = vacations.pendingTermination?.[userId] || vacations.active?.[userId];
+        if (!terminationRequest) {
+            return interaction.editReply({ content: '❌ **لم يتم العثور على طلب إنهاء إجازة معلق لهذا المستخدم.**' });
+        }
+        const settings = vacationSettings;
         const rejectCooldownHours = Number.isFinite(settings.rejectCooldownHours) ? settings.rejectCooldownHours : 12;
         
         // إزالة طلب الإنهاء وإضافة كولداون
@@ -620,23 +654,22 @@ async function handleInteraction(interaction, context) {
         vacationManager.saveVacations(vacations);
 
         const rejectedMember = await interaction.guild.members.fetch({ user: userId }).catch(() => null);
-        const rejectContainer = createDecisionContainer({
-            approved: false,
-            title: '❌ Early Termination Rejected',
-            targetMember: rejectedMember,
-            targetUserId: userId,
-            actorId: interaction.user.id,
-            guild: interaction.guild,
-            details: [
-                '**Action :** Early vacation termination rejected',
-                `**Rejection Reason :** ${reason}`,
-                `**Cooldown :** ${rejectCooldownHours} hours`
+        const decisionTimestamp = Math.floor(Date.now() / 1000);
+        const rejectContainer = createVacationActionContainer({
+            title: '❌ تم رفض طلب إنهاء الإجازة',
+            member: rejectedMember,
+            lines: [
+                '**الحالة:** تم رفض طلب الإنهاء المبكر، والإجازة مستمرة.',
+                `**مقدم الطلب:** <@${userId}>`,
+                `**تم الرفض بواسطة:** <@${interaction.user.id}>`,
+                `**سبب الرفض:** ${reason}`,
+                `**السبب الأصلي للإجازة:** ${terminationRequest.reason || 'غير محدد'}`,
+                `**الرولات المحفوظة:** ${terminationRequest.removedRoles?.map(roleId => `<@&${roleId}>`).join(' ') || 'لا توجد'}`,
+                `**فترة منع إعادة الطلب:** ${rejectCooldownHours} ساعة`,
+                `**وقت القرار:** <t:${decisionTimestamp}:f>`
             ],
             footer: 'Vacation System • Early Termination Rejected'
         });
-
-        // رد مخفي للمعتمد
-        await interaction.reply({ ...decisionPayload(rejectContainer), flags: decisionPayload(rejectContainer).flags | 64 });
 
         // تنبيه المستخدم في الخاص
         const user = await client.users.fetch(userId).catch(() => null);
@@ -657,20 +690,28 @@ async function handleInteraction(interaction, context) {
             await user.send(decisionPayload(dmContainer)).catch(() => {});
         }
 
-        if (sourceMessageId && sourceMessageId !== 'unknown' && interaction.channel) {
-            const originalMessage = await interaction.channel.messages.fetch(sourceMessageId).catch(() => null);
-            if (originalMessage) {
-                const disabledRow = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder()
-                        .setCustomId(`vac_approve_termination_${userId}`)
-                        .setLabel("Rejected.")
-                           .setEmoji("<:emoji_45:1430334556078211082>")
-                        .setStyle(ButtonStyle.Danger)
-                        .setDisabled(true),
-                                   );
-                await originalMessage.edit({ components: [rejectContainer, disabledRow] }).catch(() => {});
-            }
+        let originalMessage = interaction.message || null;
+        if (!originalMessage && sourceMessageId && sourceMessageId !== 'unknown' && interaction.channel) {
+            originalMessage = await interaction.channel.messages.fetch(sourceMessageId).catch(() => null);
         }
+        if (originalMessage) {
+            const disabledRow = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`vac_approve_termination_${userId}`)
+                    .setLabel('قبول')
+                    .setStyle(ButtonStyle.Success)
+                    .setDisabled(true),
+                new ButtonBuilder()
+                    .setCustomId(`vac_reject_termination_${userId}`)
+                    .setLabel('تم الرفض')
+                    .setStyle(ButtonStyle.Danger)
+                    .setDisabled(true)
+            );
+            await originalMessage.edit({ components: [rejectContainer, disabledRow] }).catch(error => {
+                console.error('تعذر تحديث رسالة طلب الإنهاء بعد الرفض:', error);
+            });
+        }
+        await interaction.editReply({ content: '❌ تم رفض طلب الإنهاء وتحديث بطاقة الطلب الأصلية.' });
     }
 }
 

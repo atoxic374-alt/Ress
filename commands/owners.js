@@ -1,55 +1,52 @@
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const colorManager = require('../utils/colorManager.js');
 const { logEvent } = require('../utils/logs_system.js');
-const fs = require('fs');
-const path = require('path');
-const { getDataDir, getBotConfigPath } = require('../utils/storagePaths');
+const { loadOwners, saveOwners, normalizeIds, isOwnerMember } = require('../utils/ownersStore');
 
 const name = 'owners';
 
-// مسار ملف إعدادات البوت
-const botConfigPath = getBotConfigPath();
+function getStoredOwners() {
+    return loadOwners();
+}
 
-// دالة لقراءة إعدادات البوت
-function loadBotConfig() {
+function persistOwners(owners) {
     try {
-        if (fs.existsSync(botConfigPath)) {
-            const data = fs.readFileSync(botConfigPath, 'utf8');
-            return JSON.parse(data);
-        }
-        return {
-            owners: [],
-            prefix: null,
-            settings: {},
-            activeTasks: {}
-        };
+        const saved = saveOwners(owners);
+        global.BOT_OWNERS = [...saved.users];
+        global.BOT_OWNER_ROLES = [...saved.roles];
+        if (global.updateBotOwners) global.updateBotOwners([...saved.users]);
+        if (global.updateBotOwnerRoles) global.updateBotOwnerRoles([...saved.roles]);
+        else if (global.reloadBotOwners) global.reloadBotOwners();
+        return saved;
     } catch (error) {
-        console.error('خطأ في قراءة botConfig:', error);
-        return {
-            owners: [],
-            prefix: null,
-            settings: {},
-            activeTasks: {}
-        };
+        console.error('خطأ في حفظ owners.json:', error);
+        return null;
     }
 }
 
-// دالة لحفظ إعدادات البوت
-function saveBotConfig(config) {
-    try {
-        const serialized = JSON.stringify(config, null, 2);
-        const tempPath = `${botConfigPath}.tmp`;
-        const backupPath = `${botConfigPath}.bak`;
-        fs.writeFileSync(tempPath, serialized, 'utf8');
-        fs.renameSync(tempPath, botConfigPath);
-        // تحديث نسخة الاسترجاع بعد نجاح الكتابة فقط.
-        fs.copyFileSync(botConfigPath, backupPath);
-        return true;
-    } catch (error) {
-        try { fs.unlinkSync(`${botConfigPath}.tmp`); } catch (_) {}
-        console.error('خطأ في حفظ botConfig:', error);
-        return false;
+function parseOwnerTargets(message) {
+    const users = [...(message.mentions?.users?.keys?.() || [])].map(String);
+    const roles = [...(message.mentions?.roles?.keys?.() || [])].map(String);
+    const tokens = String(message.content || '').split(/\s+/).filter(Boolean);
+    for (const token of tokens) {
+        const userMention = token.match(/^<@!?(\d{16,20})>$/);
+        const roleMention = token.match(/^<@&(\d{16,20})>$/);
+        if (userMention) users.push(userMention[1]);
+        else if (roleMention) roles.push(roleMention[1]);
+        else if (/^\d{16,20}$/.test(token)) users.push(token);
     }
+    return { users: normalizeIds(users), roles: normalizeIds(roles) };
+}
+
+function getOwnerEntries(owners = getStoredOwners()) {
+    return [
+        ...(owners.users || []).map(id => ({ type: 'user', id: String(id) })),
+        ...(owners.roles || []).map(id => ({ type: 'role', id: String(id) }))
+    ];
+}
+
+function ownerMention(entry) {
+    return entry?.type === 'role' ? `<@&${entry.id}>` : `<@${entry.id}>`;
 }
 
 // Helper function to check if a user is blocked
@@ -60,7 +57,7 @@ function isUserBlocked(userId) {
     return false;
 }
 
-async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
+async function execute(message, args, { client, scheduleSave, BOT_OWNERS, BOT_OWNER_ROLES = [] }) {
     // فحص البلوك أولاً
     if (isUserBlocked(message.author.id)) {
         const blockedEmbed = colorManager.createEmbed()
@@ -75,6 +72,8 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
     if (global.reloadBotOwners) {
         global.reloadBotOwners();
     }
+    const liveOwnerUsers = Array.isArray(global.BOT_OWNERS) ? global.BOT_OWNERS : BOT_OWNERS;
+    const liveOwnerRoles = Array.isArray(global.BOT_OWNER_ROLES) ? global.BOT_OWNER_ROLES : BOT_OWNER_ROLES;
 
     // معالجات قوية للسيرفرات الكبيرة
     const MAX_CONCURRENT_OPERATIONS = 10;
@@ -82,19 +81,24 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
     const rateLimitMap = new Map();
 
     // Only current bot owners can manage other owners
-    if (!BOT_OWNERS.includes(message.author.id)) {
-        console.log(`❌ المستخدم ${message.author.id} ليس مالك. المالكين الحاليين:`, BOT_OWNERS);
+    if (!isOwnerMember(message.member || message.author, { users: liveOwnerUsers, roles: liveOwnerRoles })) {
+        console.log(`❌ المستخدم ${message.author.id} ليس مالك. المالكين الحاليين:`, liveOwnerUsers);
         await message.react('❌');
         return;
     }
 
+    const storedOwners = getStoredOwners();
+    const ownerEntries = [
+        ...storedOwners.users.map(id => `<@${id}>`),
+        ...storedOwners.roles.map(id => `<@&${id}>`)
+    ];
     const botAvatarURL = client.user.displayAvatarURL({ dynamic: true });
     const embedColor = colorManager.getColor(botAvatarURL);
 
     // Create main menu embed
     const embed = new EmbedBuilder()
         .setTitle('Owners sys')
-        .setDescription(`**The owners :**\n${BOT_OWNERS.length > 0 ? BOT_OWNERS.map((o, i) => `${i + 1}. <@${o}>`).join('\n') : 'No owners'}`)
+        .setDescription(`**The owners :**\n${ownerEntries.length > 0 ? ownerEntries.join('\n') : 'No owners'}`)
         .setColor(embedColor)
         .setThumbnail('https://cdn.discordapp.com/attachments/1373799493111386243/1400390916564582400/318aaf0d30ab2b543f644fd161a185d9-removebg-preview.png?ex=688d1fec&is=688bce6c&hm=aec603b47db79f12933573867075bfcdc1bbd8d40471cc2ded2bade36ef3a372&')
         .setFooter({ text: 'Choose' });
@@ -172,23 +176,20 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                     try {
                         await msg.delete().catch(() => {});
 
-                        let userId = null;
-                        if (msg.mentions.users.size > 0) {
-                            userId = msg.mentions.users.first().id;
-                        } else {
-                            userId = msg.content.trim().replace(/[<@!>]/g, '');
-                        }
-
-                        if (!userId || !/^\d+$/.test(userId)) {
+                        const targets = parseOwnerTargets(msg);
+                        if (!targets.users.length && !targets.roles.length) {
                             const errorEmbed = new EmbedBuilder()
-                                .setDescription('**اي دي او منشن غلط**')
+                                .setDescription('**أرسل منشن مستخدم أو منشن رول، ويمكنك إرسال أكثر من واحد في نفس الرسالة.**')
                                 .setColor(embedColor)
                                 .setThumbnail('https://cdn.discordapp.com/attachments/1373799493111386243/1400390144795738175/download__2_-removebg-preview.png?ex=688d1f34&is=688bcdb4&hm=40da8d91a92062c95eb9d48f307697ec0010860aca64dd3f8c3c045f3c2aa13a&');
 
                             return interaction.followUp({ embeds: [errorEmbed], ephemeral: true });
                         }
 
-                        if (BOT_OWNERS.includes(userId)) {
+                        const currentOwners = getStoredOwners();
+                        const newUsers = targets.users.filter(id => !currentOwners.users.includes(id));
+                        const newRoles = targets.roles.filter(id => !currentOwners.roles.includes(id));
+                        if (!newUsers.length && !newRoles.length) {
                             const alreadyEmbed = new EmbedBuilder()
                                 .setDescription('**ذا اونر اصلا**')
                                 .setColor(embedColor)
@@ -198,33 +199,22 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                         }
 
                         try {
-                            const user = await client.users.fetch(userId);
-                            // إضافة المالك للمصفوفة المحلية
-                            BOT_OWNERS.push(userId);
-
-                            // تحديث ملف botConfig.json أولاً
-                            let botConfig = loadBotConfig();
-                            botConfig.owners = [...BOT_OWNERS]; // نسخ المصفوفة
-                            const saveSuccess = saveBotConfig(botConfig);
-
-                            if (saveSuccess) {
-                                // تحديث المتغير العالمي فقط بعد نجاح الحفظ
-                                if (global.updateBotOwners) {
-                                    global.updateBotOwners([...BOT_OWNERS]);
-                                }
-                                
-                                // تحديث القائمة العالمية فوراً لضمان مزامنة الأوامر
-                                global.BOT_OWNERS = [...BOT_OWNERS];
-
-                                // تحديث متغير البيئة
-                                process.env.BOT_OWNERS = BOT_OWNERS.join(',');
-
-                                console.log(`✅ تمت إضافة المالك ${userId} بنجاح. المالكين الحاليين:`, BOT_OWNERS);
-                            } else {
-                                // إذا فشل الحفظ، إزالة المالك من المصفوفة المحلية
-                                BOT_OWNERS.pop();
-                                throw new Error('فشل في حفظ ملف الإعدادات');
+                            const users = [];
+                            for (const userId of newUsers) {
+                                const user = await client.users.fetch(userId);
+                                users.push({ id: userId, name: user.username });
                             }
+                            const roles = [];
+                            for (const roleId of newRoles) {
+                                const role = await message.guild.roles.fetch(roleId).catch(() => null);
+                                if (!role) throw new Error(`الرول غير موجود: ${roleId}`);
+                                roles.push({ id: roleId, name: role.name });
+                            }
+                            const savedOwners = persistOwners({
+                                users: [...currentOwners.users, ...newUsers],
+                                roles: [...currentOwners.roles, ...newRoles]
+                            });
+                            if (!savedOwners) throw new Error('فشل في حفظ owners.json');
 
                             scheduleSave();
 
@@ -235,12 +225,12 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                                 description: `A new bot owner has been added`,
                                 user: message.author,
                                 fields: [
-                                    { name: 'Added Owner', value: `<@${userId}> (${user.username})`, inline: true }
+                                    { name: 'Added Owners', value: [...users.map(user => `<@${user.id}> (${user.name})`), ...roles.map(role => `<@&${role.id}> (${role.name})`)].join('\n'), inline: true }
                                 ]
                             });
 
                             const successEmbed = new EmbedBuilder()
-                                .setDescription(`**✅ Complete add ${user.username}**`)
+                                .setDescription(`**✅ تمت إضافة ${users.length + roles.length} أونر بنجاح**\n${[...newUsers.map(id => `<@${id}>`), ...newRoles.map(id => `<@&${id}>`)].join(' ، ')}`)
                                 .setColor(embedColor)
                                 .setThumbnail('https://cdn.discordapp.com/attachments/1373799493111386243/1400645490118234132/download__8_-removebg-preview.png?ex=688d6443&is=688c12c3&hm=217945651e6a5f649ede7719b4572da60d009a8aa461a507b72e2f82ea59a4cd&');
 
@@ -249,7 +239,7 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                             // Update main menu
                             const newEmbed = new EmbedBuilder()
                                 .setTitle('owners sys')
-                                .setDescription(`** owners :**\n${BOT_OWNERS.length > 0 ? BOT_OWNERS.map((o, i) => `${i + 1}. <@${o}>`).join('\n') : 'No owners'}`)
+                                .setDescription(`** owners :**\n${[...savedOwners.users.map(id => `<@${id}>`), ...savedOwners.roles.map(id => `<@&${id}>`)].join('\n') || 'No owners'}`)
                                 .setColor(embedColor)
                                 .setThumbnail('https://cdn.discordapp.com/attachments/1373799493111386243/1400390916564582400/318aaf0d30ab2b543f644fd161a185d9-removebg-preview.png?ex=688d1fec&is=688bce6c&hm=aec603b47db79f12933573867075bfcdc1bbd8d40471cc2ded2bade36ef3a372&')
                                 .setFooter({ text: 'Choose' });
@@ -277,7 +267,9 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                 });
 
             } else if (interaction.customId === 'owners_remove') {
-                if (BOT_OWNERS.length <= 1) {
+                const currentOwners = getStoredOwners();
+                const ownerEntries = getOwnerEntries(currentOwners);
+                if (ownerEntries.length <= 1) {
                     const errorEmbed = new EmbedBuilder()
                         .setDescription('**لازم واحد عالاقل اونر**')
                         .setColor(embedColor)
@@ -287,12 +279,18 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                 }
 
                 let ownersList = '**اختر رقم المالك الذي تريد حذفه:**\n\n';
-                for (let i = 0; i < BOT_OWNERS.length; i++) {
-                    try {
-                        const user = await client.users.fetch(BOT_OWNERS[i]);
-                        ownersList += `${i + 1}. ${user.username} (<@${BOT_OWNERS[i]}>)\n`;
-                    } catch (error) {
-                        ownersList += `${i + 1}. مستخدم غير موجود (${BOT_OWNERS[i]})\n`;
+                for (let i = 0; i < ownerEntries.length; i++) {
+                    const entry = ownerEntries[i];
+                    if (entry.type === 'role') {
+                        const role = await message.guild.roles.fetch(entry.id).catch(() => null);
+                        ownersList += `${i + 1}. ${role ? `رول: ${role.name}` : 'رول غير موجود'} (${ownerMention(entry)})\n`;
+                    } else {
+                        try {
+                            const user = await client.users.fetch(entry.id);
+                            ownersList += `${i + 1}. ${user.username} (${ownerMention(entry)})\n`;
+                        } catch (error) {
+                            ownersList += `${i + 1}. مستخدم غير موجود (${ownerMention(entry)})\n`;
+                        }
                     }
                 }
                 ownersList += '\n**send number :**';
@@ -317,7 +315,7 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                         await msg.delete().catch(() => {});
 
                         const num = parseInt(msg.content.trim());
-                        if (isNaN(num) || num < 1 || num > BOT_OWNERS.length) {
+                        if (isNaN(num) || num < 1 || num > ownerEntries.length) {
                             const errorEmbed = new EmbedBuilder()
                                 .setDescription('**رقم غير صحيح !**')
                                 .setColor(embedColor)
@@ -326,10 +324,10 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                             return interaction.followUp({ embeds: [errorEmbed], ephemeral: true });
                         }
 
-                        const removedOwnerId = BOT_OWNERS[num - 1];
+                        const removedEntry = ownerEntries[num - 1];
 
                         // Prevent removing self if it's the last owner
-                        if (removedOwnerId === message.author.id && BOT_OWNERS.length === 1) {
+                        if (ownerEntries.length <= 1) {
                             const errorEmbed = new EmbedBuilder()
                                 .setDescription('**لا يمكنك ازاله اخر اونر**')
                                 .setColor(embedColor)
@@ -338,101 +336,32 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                             return interaction.followUp({ embeds: [errorEmbed], ephemeral: true });
                         }
 
-                        try {
-                            const removedUser = await client.users.fetch(removedOwnerId);
-                            // حفظ المعرف المحذوف للتراجع في حالة الفشل
-                            const removedId = BOT_OWNERS[num - 1];
-                            
-                            // حذف المالك من المصفوفة المحلية
-                            BOT_OWNERS.splice(num - 1, 1);
-
-                            // تحديث ملف botConfig.json أولاً
-                            let botConfig = loadBotConfig();
-                            botConfig.owners = [...BOT_OWNERS]; // نسخ المصفوفة
-                            const saveSuccess = saveBotConfig(botConfig);
-
-                            if (saveSuccess) {
-                                // تحديث المتغير العالمي فقط بعد نجاح الحفظ
-                                if (global.updateBotOwners) {
-                                    global.updateBotOwners([...BOT_OWNERS]);
-                                }
-                                
-                                // تحديث القائمة العالمية فوراً لضمان مزامنة الأوامر
-                                global.BOT_OWNERS = [...BOT_OWNERS];
-
-                                // تحديث متغير البيئة
-                                process.env.BOT_OWNERS = BOT_OWNERS.join(',');
-
-                                console.log(`✅ تم حذف المالك ${removedId} بنجاح. المالكين الحاليين:`, BOT_OWNERS);
-                            } else {
-                                // إذا فشل الحفظ، إعادة المالك للمصفوفة المحلية
-                                BOT_OWNERS.splice(num - 1, 0, removedId);
-                                throw new Error('فشل في حفظ ملف الإعدادات');
-                            }
-
-                            scheduleSave();
-
-                            // Log the event
-                            logEvent(client, message.guild, {
-                                type: 'ADMIN_ACTIONS',
-                                title: 'Bot Owner Removed',
-                                description: `A bot owner has been removed`,
-                                user: message.author,
-                                fields: [
-                                    { name: 'Removed Owner', value: `<@${removedOwnerId}> (${removedUser.username})`, inline: true }
-                                ]
-                            });
-
-                            const successEmbed = new EmbedBuilder()
-                                .setDescription(`**✅ Completely delete ${removedUser.username}!**`)
-                                .setColor(embedColor)
-                                .setThumbnail('https://cdn.discordapp.com/attachments/1373799493111386243/1400645486272057364/download__7_-removebg-preview.png?ex=688d6442&is=688c12c2&hm=2375cd57724a3ffe3b0073bef7fa7d1aa08f3b79200e33f346cdce03cfd27e9a&');
-
-                            await interaction.followUp({ embeds: [successEmbed], ephemeral: true });
-
-                        } catch (error) {
-                            // حذف حتى لو لم يتم العثور على المستخدم
-                            const removedId = BOT_OWNERS[num - 1];
-                            BOT_OWNERS.splice(num - 1, 1);
-
-                            // تحديث ملف botConfig.json أولاً
-                            let botConfig = loadBotConfig();
-                            botConfig.owners = [...BOT_OWNERS]; // نسخ المصفوفة
-                            const saveSuccess = saveBotConfig(botConfig);
-
-                            if (saveSuccess) {
-                                // تحديث المتغير العالمي فقط بعد نجاح الحفظ
-                                if (global.updateBotOwners) {
-                                    global.updateBotOwners([...BOT_OWNERS]);
-                                }
-                                
-                                // تحديث القائمة العالمية فوراً لضمان مزامنة الأوامر
-                                global.BOT_OWNERS = [...BOT_OWNERS];
-
-                                // تحديث متغير البيئة
-                                process.env.BOT_OWNERS = BOT_OWNERS.join(',');
-
-                                console.log(`✅ تم حذف المالك ${removedId} (مستخدم غير موجود). المالكين الحاليين:`, BOT_OWNERS);
-                            } else {
-                                // إذا فشل الحفظ، إعادة المالك للمصفوفة المحلية
-                                BOT_OWNERS.splice(num - 1, 0, removedId);
-                                throw new Error('فشل في حفظ ملف الإعدادات');
-                            }
-
-                            scheduleSave();
-
-                            const successEmbed = new EmbedBuilder()
-                                .setDescription('**Complete delete**')
-                                .setColor(embedColor)
-                                .setThumbnail('https://cdn.discordapp.com/attachments/1373799493111386243/1400645490118234132/download__8_-removebg-preview.png?ex=688d6443&is=688c12c3&hm=217945651e6a5f649ede7719b4572da60d009a8aa461a507b72e2f82ea59a4cd&');
-
-                            await interaction.followUp({ embeds: [successEmbed], ephemeral: true });
-                        }
+                        const nextOwners = {
+                            users: currentOwners.users.filter(id => !(removedEntry.type === 'user' && String(id) === removedEntry.id)),
+                            roles: currentOwners.roles.filter(id => !(removedEntry.type === 'role' && String(id) === removedEntry.id))
+                        };
+                        const savedOwners = persistOwners(nextOwners);
+                        if (!savedOwners) throw new Error('فشل في حفظ owners.json');
+                        BOT_OWNERS.splice(0, BOT_OWNERS.length, ...savedOwners.users);
+                        console.log(`✅ تم حذف ${ownerMention(removedEntry)} من الأونرات.`);
+                        scheduleSave();
+                        logEvent(client, message.guild, {
+                            type: 'ADMIN_ACTIONS',
+                            title: 'Bot Owner Removed',
+                            description: 'A bot owner user or role has been removed',
+                            user: message.author,
+                            fields: [{ name: 'Removed Owner', value: ownerMention(removedEntry), inline: true }]
+                        });
+                        const successEmbed = new EmbedBuilder()
+                            .setDescription(`**✅ تم حذف ${ownerMention(removedEntry)} من الأونرات**`)
+                            .setColor(embedColor)
+                            .setThumbnail('https://cdn.discordapp.com/attachments/1370645486272057364/download__7_-removebg-preview.png');
+                        await interaction.followUp({ embeds: [successEmbed], ephemeral: true });
 
                         // Update main menu
                         const newEmbed = new EmbedBuilder()
                             .setTitle('Owners sys')
-                            .setDescription(`**Owners :**\n${BOT_OWNERS.length > 0 ? BOT_OWNERS.map((o, i) => `${i + 1}. <@${o}>`).join('\n') : 'no owners'}`)
+                            .setDescription(`**Owners :**\n${getOwnerEntries(getStoredOwners()).map((entry, i) => `${i + 1}. ${ownerMention(entry)}`).join('\n') || 'no owners'}`)
                             .setColor(embedColor)
                             .setThumbnail('https://cdn.discordapp.com/attachments/1373799493111386243/1400390916564582400/318aaf0d30ab2b543f644fd161a185d9-removebg-preview.png?ex=688d1fec&is=688bce6c&hm=aec603b47db79f12933573867075bfcdc1bbd8d40471cc2ded2bade36ef3a372&')
                             .setFooter({ text: 'Choose' });
@@ -451,7 +380,8 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                 });
 
             } else if (interaction.customId === 'owners_list') {
-                if (BOT_OWNERS.length === 0) {
+                const listedOwners = getOwnerEntries(getStoredOwners());
+                if (listedOwners.length === 0) {
                     const noOwnersEmbed = new EmbedBuilder()
                         .setDescription('**no owners yet**')
                         .setColor(embedColor)
@@ -461,13 +391,18 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                 }
 
                 let ownersList = '**list :**\n\n';
-                for (let i = 0; i < BOT_OWNERS.length; i++) {
-                    const ownerId = BOT_OWNERS[i];
-                    try {
-                        const user = await client.users.fetch(ownerId);
-                        ownersList += `${i + 1}. **${user.username}** - <@${ownerId}>\n`;
-                    } catch (error) {
-                        ownersList += `${i + 1}. **مستخدم غير موجود** - ${ownerId}\n`;
+                for (let i = 0; i < listedOwners.length; i++) {
+                    const entry = listedOwners[i];
+                    if (entry.type === 'role') {
+                        const role = await message.guild.roles.fetch(entry.id).catch(() => null);
+                        ownersList += `${i + 1}. **${role?.name || 'رول غير موجود'}** - ${ownerMention(entry)}\n`;
+                    } else {
+                        try {
+                            const user = await client.users.fetch(entry.id);
+                            ownersList += `${i + 1}. **${user.username}** - ${ownerMention(entry)}\n`;
+                        } catch (error) {
+                            ownersList += `${i + 1}. **مستخدم غير موجود** - ${ownerMention(entry)}\n`;
+                        }
                     }
                 }
 
@@ -477,7 +412,7 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
                     .setColor(embedColor)
                     .setThumbnail('https://cdn.discordapp.com/attachments/1373799493111386243/1400661717582745640/images__3_-removebg-preview.png?ex=688d7360&is=688c21e0&hm=c1e7b01d1b7a5420184eb4049f72e6f92ee05dbb70cd68f06ecbc0592dacb446&')
                     .setTimestamp()
-                    .setFooter({ text: `All owners: ${BOT_OWNERS.length}` });
+                    .setFooter({ text: `All owners: ${listedOwners.length}` });
 
                 await interaction.reply({ embeds: [listEmbed], ephemeral: true });
             }
@@ -509,4 +444,4 @@ async function execute(message, args, { client, scheduleSave, BOT_OWNERS }) {
     });
 }
 
-module.exports = { name, execute };
+module.exports = { name, execute, parseOwnerTargets };

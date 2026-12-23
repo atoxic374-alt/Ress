@@ -57,21 +57,28 @@ const LATIN_FONT_FAMILY = '"Cairo", "Segoe UI", "Arial", sans-serif';
 const ARABIC_FONT_FAMILY = '"Cairo", "Tajawal", "Noto Sans Arabic", "Segoe UI", "Arial", sans-serif';
 
 const CONTROL_META = {
-  open: { label: 'Open', emoji: '<:emoji_15:1485476015688908830>', description: 'فتح الروم والسماح بالدخول' },
-  lock: { label: 'Lock', emoji: '<:emoji_18:1485476234199826472>', description: 'قفل الروم ومنع الدخول العام' },
-  show: { label: 'Show', emoji: '<:emoji_17:1485476188091580446>', description: 'إظهار الروم للجميع' },
-  hide: { label: 'Hide', emoji: '<:emoji_17:1485476100774821938>', description: 'إخفاء الروم عن الجميع' },
-  invite: { label: 'Invite', emoji: '<:emoji_28:1485476567239888907>', description: 'إنشاء دعوة مباشرة للروم' },
+  open: { label: 'Open', emoji: '<:emoji_15:1485476015688908830>', description: 'فتح الروم' },
+  lock: { label: 'Lock', emoji: '<:emoji_18:1485476234199826472>', description: 'قفل الروم' },
+  show: { label: 'Show', emoji: '<:emoji_17:1485476188091580446>', description: 'إظهار الروم' },
+  hide: { label: 'Hide', emoji: '<:emoji_17:1485476100774821938>', description: 'إخفاء الروم' },
+  invite: { label: 'Invite', emoji: '<:emoji_28:1485476567239888907>', description: 'إنشاء رابط دخول للروم' },
   rename: { label: 'Rename', emoji: '<:emoji_5:1484364982094266428>', description: 'تغيير اسم الروم' },
   limit: { label: 'Limit', emoji: '<:emoji_19:1485476294966640781>', description: 'تعديل حد أعضاء الروم' },
   region: { label: 'Region', emoji: '<:emoji_23:1485476473153392721>', description: 'تغيير ريجن الصوت' },
-  allow: { label: 'Allow', emoji: '<:emoji_21:1485476368740519986>', description: 'السماح لعضو بالدخول والرؤية' },
+  allow: { label: 'Allow', emoji: '<:emoji_21:1485476368740519986>', description: 'السماح لعضو بالدخول' },
   reject: { label: 'Deny', emoji: '<:emoji_23:1485476405151268904>', description: 'إزالة سماح أو حظر أو مسؤول' },
-  music: { label: 'Music', emoji: '<:emoji_26:1485476531818987641>', description: 'سحب بوت أغاني إلى الروم إن أمكن' },
+  music: { label: 'Music', emoji: '<:emoji_26:1485476531818987641>', description: 'سحب بوت ميوزك ' },
   admin: { label: 'Admin', emoji: '<:emoji_21:1485476329171320855>', description: 'إدارة مسؤولي الروم' },
   transfer: { label: 'Transfer', emoji: '<:emoji_23:1485476446330945777>', description: 'نقل ملكية الروم' },
   actions: { label: 'Actions', emoji: '⚡', description: 'عقوبات وتحكم سريع بالأعضاء' }
 };
+
+const CONTROL_LAYOUT_ROWS = Object.freeze([
+  Object.freeze(['open', 'lock', 'show', 'hide']),
+  Object.freeze(['rename', 'limit', 'allow']),
+  Object.freeze(['reject', 'region', 'invite']),
+  Object.freeze(['admin', 'music', 'transfer'])
+]);
 
 const TEMP_SETTINGS_META = {
   category: { label: 'Category'  },
@@ -86,8 +93,7 @@ const TEMP_SETTINGS_META = {
   top: { label: 'Top',},
   controls: { label: 'Controls' },
   refresh: { label: 'Refresh'},
-  close: { label: 'Close'},
-  support: { label: 'Support'}
+  close: { label: 'Close' }
 };
 
 const ACTION_OPTIONS = [
@@ -159,9 +165,6 @@ function migrateDataStructure(raw) {
     if (!('topMessageId' in guildConfig)) guildConfig.topMessageId = null;
     if (!Number.isFinite(guildConfig.topLastUpdatedAt)) guildConfig.topLastUpdatedAt = 0;
     if (!('topSeparatorImage' in guildConfig) || !guildConfig.topSeparatorImage || typeof guildConfig.topSeparatorImage !== 'object') guildConfig.topSeparatorImage = null;
-    if (!('supportCategoryId' in guildConfig)) guildConfig.supportCategoryId = null;
-    if (!('supportLobbyChannelId' in guildConfig)) guildConfig.supportLobbyChannelId = null;
-    if (!guildConfig.supportRooms || typeof guildConfig.supportRooms !== 'object' || Array.isArray(guildConfig.supportRooms)) guildConfig.supportRooms = {};
   }
 
   for (const profile of Object.values(migrated.users)) {
@@ -284,9 +287,6 @@ function getGuildConfig(guildId) {
       topMessageId: null,
       topLastUpdatedAt: 0,
       topSeparatorImage: null,
-      supportCategoryId: null,
-      supportLobbyChannelId: null,
-      supportRooms: {},
       autoCleanEnabled: false,
       autoCleanIntervalMs: DEFAULT_AUTO_CLEAN_MS,
       maxRoomAgeMs: 0,
@@ -464,46 +464,9 @@ function invalidateControlCardCache(guildId) {
   }
 }
 
-const MUSIC_BOT_SIGNATURE = /music|song|player|luna|hydra|probot|vexera|chip|rythm|tunes|radio/i;
-
-function isMusicBotMember(member) {
-  if (!member?.user?.bot) return false;
-  const signature = [
-    member.user.username,
-    member.user.globalName,
-    member.displayName,
-    member.nickname,
-    member.user.tag
-  ].filter(Boolean).join(' ');
-  return MUSIC_BOT_SIGNATURE.test(signature);
-}
-
-function getMusicMovePermissionError(guild, sourceChannel, targetChannel) {
-  const botMember = guild?.members?.me || guild?.members?.cache?.get(guild?.client?.user?.id);
-  if (!botMember) return 'تعذر التحقق من عضو البوت داخل السيرفر.';
-  const required = [
-    PermissionsBitField.Flags.ViewChannel,
-    PermissionsBitField.Flags.Connect,
-    PermissionsBitField.Flags.MoveMembers
-  ];
-  const missingByChannel = [];
-  for (const channel of [sourceChannel, targetChannel]) {
-    const permissions = channel?.permissionsFor?.(botMember);
-    if (!permissions) {
-      missingByChannel.push(`${channel?.name || channel?.id || 'voice'}`);
-      continue;
-    }
-    const missing = permissions.missing(required);
-    if (missing.length) missingByChannel.push(`${channel.name || channel.id}: ${missing.join(', ')}`);
-  }
-  return missingByChannel.length ? `صلاحيات البوت ناقصة في روم الميوزك أو الروم الهدف: ${missingByChannel.join(' | ')}` : null;
-}
-
-async function syncMusicBotNicknameForRoom(guild, roomChannel, reason = 'Sync temp room music bot nickname', botMember = null) {
+async function syncMusicBotNicknameForRoom(guild, roomChannel, reason = 'Sync temp room music bot nickname') {
   if (!guild || !roomChannel?.isVoiceBased?.()) return { total: 0, renamed: 0, failed: 0 };
-  const bots = botMember
-    ? [botMember].filter(member => member?.user?.bot && member.voice?.channelId === roomChannel.id)
-    : [...(roomChannel.members?.values?.() || [])].filter(member => member?.user?.bot);
+  const bots = [...(roomChannel.members?.values?.() || [])].filter(member => member?.user?.bot);
   if (!bots.length) return { total: 0, renamed: 0, failed: 0 };
 
   let renamed = 0;
@@ -517,48 +480,6 @@ async function syncMusicBotNicknameForRoom(guild, roomChannel, reason = 'Sync te
     else failed += 1;
   }
   return { total: bots.length, renamed, failed };
-}
-
-/**
- * Moves the single unambiguous music bot from the configured source room into a
- * target voice room. Calls for the same target are serialized and safe to
- * repeat: an already-present music bot is reported without another move.
- */
-async function ensureMusicBotInVoiceRoom(guild, targetChannel, options = {}) {
-  const sourceChannelId = Object.prototype.hasOwnProperty.call(options, 'musicChannelId')
-    ? options.musicChannelId
-    : (guild?.id ? getGuildConfig(guild.id).musicChannelId : null);
-  const lockKey = `music:${guild?.id || 'unknown'}:${targetChannel?.id || 'unknown'}`;
-  return runSerialized(lockKey, async () => {
-    if (!guild || !targetChannel?.isVoiceBased?.()) return { ok: false, code: 'INVALID_TARGET' };
-    if (!sourceChannelId) return { ok: false, code: 'MUSIC_CHANNEL_NOT_CONFIGURED' };
-
-    const sourceChannel = guild.channels.cache.get(sourceChannelId) || await guild.channels.fetch(sourceChannelId).catch(() => null);
-    if (!sourceChannel?.isVoiceBased?.()) return { ok: false, code: 'INVALID_MUSIC_CHANNEL' };
-
-    const targetMusicBots = [...(targetChannel.members?.values?.() || [])].filter(isMusicBotMember);
-    if (targetMusicBots.length > 1) return { ok: false, code: 'AMBIGUOUS_TARGET_BOTS', sourceChannel, targetChannel };
-    if (targetMusicBots.length === 1) {
-      const musicBot = targetMusicBots[0];
-      const nicknameSync = await syncMusicBotNicknameForRoom(guild, targetChannel, options.reason || 'Sync music bot nickname', musicBot);
-      return { ok: true, alreadyPresent: true, moved: false, musicBot, sourceChannel, targetChannel, nicknameSync };
-    }
-    if (sourceChannel.id === targetChannel.id) return { ok: false, code: 'TARGET_IS_MUSIC_CHANNEL', sourceChannel, targetChannel };
-
-    const permissionError = getMusicMovePermissionError(guild, sourceChannel, targetChannel);
-    if (permissionError) return { ok: false, code: 'MISSING_PERMISSIONS', error: permissionError, sourceChannel, targetChannel };
-
-    const sourceBots = [...(sourceChannel.members?.values?.() || [])]
-      .filter(member => member?.voice?.channelId === sourceChannel.id && isMusicBotMember(member));
-    if (!sourceBots.length) return { ok: false, code: 'MUSIC_BOT_NOT_FOUND', sourceChannel, targetChannel };
-    if (sourceBots.length > 1) return { ok: false, code: 'AMBIGUOUS_SOURCE_BOTS', sourceChannel, targetChannel };
-
-    const musicBot = sourceBots[0];
-    const moved = await musicBot.voice?.setChannel?.(targetChannel, options.reason || 'Move music bot to voice room').then(() => true).catch(() => false);
-    if (!moved) return { ok: false, code: 'MOVE_FAILED', musicBot, sourceChannel, targetChannel };
-    const nicknameSync = await syncMusicBotNicknameForRoom(guild, targetChannel, options.reason || 'Sync music bot nickname', musicBot);
-    return { ok: true, alreadyPresent: false, moved: true, musicBot, sourceChannel, targetChannel, nicknameSync };
-  });
 }
 
 async function moveRoomBotsToMusicSourceBeforeDelete(guild, roomChannel, reason = 'Return music bots to source room before temp room deletion') {
@@ -869,15 +790,6 @@ function getGuildUserProfiles(guildId) {
     .map(([key, profile]) => ({ userId: key.split(':')[1], profile }));
 }
 
-function getRoomLabel(guild, userId, profile) {
-  const roomRecord = getRoomRecord(guild.id, userId);
-  const roomId = roomRecord?.channelId || null;
-  const roomChannel = roomId ? guild.channels.cache.get(roomId) : null;
-  if (roomChannel) return `<#${roomChannel.id}>`;
-  const fallbackName = profile.lastKnownRoomName || roomRecord?.lastKnownRoomName || roomRecord?.ownerDisplayName || profile.lastKnownDisplayName || 'Unknown Room';
-  return `**${sanitizeRoomName(fallbackName, 'Unknown Room')}**`;
-}
-
 function getLiveRoomVoiceMs(roomRecord, now = Date.now()) {
   if (!roomRecord?.memberSessionStarts || typeof roomRecord.memberSessionStarts !== 'object') return 0;
   return Object.values(roomRecord.memberSessionStarts).reduce((total, startedAt) => {
@@ -898,35 +810,6 @@ function getTempTopEntries(guild) {
     .filter(entry => entry.totalVoiceMs > 0)
     .sort((a, b) => b.totalVoiceMs - a.totalVoiceMs);
 }
-
-function buildTopVoiceRoomsDescription(guild, limit = 10) {
-  const entries = getTempTopEntries(guild);
-
-  if (!entries.length) {
-    return {
-      totalEntries: 0,
-      description: [
-        '**لا يوجد أي وقت صوتي مسجل للرومات المؤقتة حتى الآن.**',
-        '',
-        '**سيظهر التوب تلقائياً بعد تجميع الوقت داخل الرومات المؤقتة.**'
-      ].join('\n')
-    };
-  }
-
-  const currentEntries = entries.slice(0, limit);
-
-  return {
-    totalEntries: entries.length,
-    description: currentEntries.map(({ userId, profile, totalVoiceMs }, index) => [
-      `**#${index + 1}**`,
-      `**Owner :** <@${userId}>`,
-      `**Room :** ${getRoomLabel(guild, userId, profile)}`,
-      `**Room Voice :** ${formatTopVoiceDuration(totalVoiceMs)}`,
-      ''
-    ].join('\n')).join('\n\n')
-  };
-}
-
 
 async function reorderTempCategoryByTop(guild) {
   const config = getGuildConfig(guild.id);
@@ -1524,28 +1407,194 @@ ${ownerName}` : '**غير متوفر**', inline: true },
   });
 }
 
-function createTopVoiceEmbed(guild) {
-  const iconUrl = guild.iconURL({ extension: 'png', size: 256 }) || undefined;
-  const topData = buildTopVoiceRoomsDescription(guild);
-  const config = getGuildConfig(guild.id);
-  const separatorAsset = loadTopSeparatorAsset(config, guild.id);
-  const embed = colorManager.createEmbed()
-    .setTitle('**Top**')
-    .setAuthor({ name: `${guild.name} • Temp Voice `, iconURL: iconUrl })
-    .setDescription(topData.description)
-    .setThumbnail(iconUrl)
-    .setFooter({ text: `By Ahmed. • ${guild.name}` })
-    .setTimestamp(new Date());
+async function createTopVoiceCanvas(guild) {
+  const allEntries = getTempTopEntries(guild);
+  const entries = allEntries.slice(0, 10);
+  const width = 1600;
+  const rowHeight = 72;
+  const rowGap = 8;
+  const listTop = 394;
+  const height = entries.length
+    ? listTop + (entries.length * rowHeight) + ((entries.length - 1) * rowGap) + 112
+    : 780;
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext('2d');
 
-  if (separatorAsset) embed.setImage(`attachment://${separatorAsset.attachmentName}`);
+  // يستخرج اللون من أيقونة السيرفر؛ جميع لمسات اللون أدناه مشتقة من هذه القيمة.
+  const accent = await getGuildAccent(guild);
+  const accentBright = mixHexColors(accent, '#ffffff', 0.30);
+  const accentDeep = mixHexColors(accent, '#070c14', 0.84);
+  const accentPanel = mixHexColors(accent, '#111a27', 0.72);
 
-  return {
-    embed,
-    separatorAsset,
-    topData
+  const background = ctx.createLinearGradient(0, 0, width, height);
+  background.addColorStop(0, '#080d16');
+  background.addColorStop(0.55, '#0d1420');
+  background.addColorStop(1, mixHexColors(accentDeep, '#090d14', 0.42));
+  ctx.fillStyle = background;
+  ctx.fillRect(0, 0, width, height);
+
+  const accentGlow = ctx.createRadialGradient(width * 0.82, 105, 15, width * 0.82, 105, 620);
+  accentGlow.addColorStop(0, toRgba(accent, 0.19));
+  accentGlow.addColorStop(0.50, toRgba(accent, 0.055));
+  accentGlow.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = accentGlow;
+  ctx.fillRect(0, 0, width, height);
+
+  drawRoundedRect(ctx, 30, 30, width - 60, height - 60, 38, 'rgba(5,9,15,0.78)',
+    { color: 'rgba(0,0,0,0.34)', blur: 28, x: 0, y: 14 }, toRgba(accent, 0.24));
+
+  const headerGradient = ctx.createLinearGradient(76, 58, 1518, 320);
+  headerGradient.addColorStop(0, accentDeep);
+  headerGradient.addColorStop(0.50, accentPanel);
+  headerGradient.addColorStop(1, '#111722');
+  drawRoundedRect(ctx, 72, 58, 1456, 264, 28, headerGradient,
+    { color: 'rgba(0,0,0,0.28)', blur: 20, x: 0, y: 10 }, 'rgba(255,255,255,0.10)');
+
+  // صورة الزينة اختيارية وتظهر بخفوت حتى لا تنافس بيانات الترتيب.
+  const separatorAsset = loadTopSeparatorAsset(getGuildConfig(guild.id), guild.id);
+  if (separatorAsset?.buffer) {
+    const decorativeImage = await loadImage(separatorAsset.buffer).catch(() => null);
+    if (decorativeImage) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(940, 74, 350, 224);
+      ctx.clip();
+      ctx.globalAlpha = 0.10;
+      const scale = Math.max(350 / decorativeImage.width, 224 / decorativeImage.height);
+      const drawWidth = decorativeImage.width * scale;
+      const drawHeight = decorativeImage.height * scale;
+      ctx.drawImage(decorativeImage, 940 + ((350 - drawWidth) / 2), 74 + ((224 - drawHeight) / 2), drawWidth, drawHeight);
+      ctx.globalAlpha = 1;
+      const tint = ctx.createLinearGradient(940, 74, 1290, 298);
+      tint.addColorStop(0, toRgba(accent, 0.16));
+      tint.addColorStop(1, 'rgba(5,9,15,0.48)');
+      ctx.fillStyle = tint;
+      ctx.fillRect(940, 74, 350, 224);
+      ctx.restore();
+    }
+  }
+
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = toRgba(accentBright, 0.92);
+  ctx.font = `700 19px ${LATIN_FONT_FAMILY}`;
+  ctx.fillText('TEMP VOICE  /  LEADERBOARD', 126, 112);
+  ctx.fillStyle = '#f7f9fc';
+  ctx.shadowColor = 'rgba(0,0,0,0.26)';
+  ctx.shadowBlur = 12;
+  ctx.font = `800 ${fitTextSize(ctx, 'TOP VOICE ROOMS', 820, 68, 52, LATIN_FONT_FAMILY, '800')}px ${LATIN_FONT_FAMILY}`;
+  ctx.fillText('TOP VOICE ROOMS', 122, 177);
+  ctx.shadowBlur = 0;
+  drawRoundedRect(ctx, 126, 260, 286, 38, 19, toRgba(accent, 0.18), null, toRgba(accentBright, 0.30));
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(248,250,253,0.92)';
+  ctx.font = `700 16px ${LATIN_FONT_FAMILY}`;
+  ctx.fillText(`TOTAL OWNERS  •  ${allEntries.length}`, 269, 279);
+
+  await drawCircularServerIcon(ctx, guild, 1404, 154, 98, accent);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(248,250,253,0.90)';
+  ctx.font = `700 ${fitTextSize(ctx, guild.name || 'Server', 240, 20, 14, ARABIC_FONT_FAMILY, '700')}px ${ARABIC_FONT_FAMILY}`;
+  ctx.fillText(clampText(ctx, guild.name || 'Server', 240), 1404, 237);
+
+  const resolveEntry = entry => {
+    const member = guild.members?.cache?.get?.(entry.userId);
+    const ownerName = member?.displayName || member?.user?.globalName || member?.user?.username
+      || entry.profile?.lastKnownDisplayName || `User ${String(entry.userId).slice(-5)}`;
+    const roomRecord = getRoomRecord(guild.id, entry.userId);
+    const roomChannel = roomRecord?.channelId ? guild.channels.cache.get(roomRecord.channelId) : null;
+    const roomName = roomChannel?.name
+      ? `#${roomChannel.name}`
+      : sanitizeRoomName(roomRecord?.lastKnownRoomName || entry.profile?.lastKnownRoomName || 'الروم غير نشط', 'الروم غير نشط');
+    const durationText = formatTopVoiceDuration(entry.totalVoiceMs).replace(/\*\*/g, '').replace(/\s*,\s*/g, ' ');
+    return { ownerName, roomName, durationText };
   };
-}
 
+  const columnsY = 356;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(216,225,237,0.56)';
+  ctx.font = `700 16px ${LATIN_FONT_FAMILY}`;
+  ctx.fillText('RANK', 128, columnsY);
+  ctx.fillText('OWNER  /  TEMP ROOM', 228, columnsY);
+  ctx.textAlign = 'right';
+  ctx.fillText('VOICE TIME', 1472, columnsY);
+
+  if (!entries.length) {
+    drawRoundedRect(ctx, 94, listTop, width - 188, 200, 24, accentPanel,
+      { color: 'rgba(0,0,0,0.25)', blur: 18, x: 0, y: 9 }, 'rgba(255,255,255,0.08)');
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#f7f9fc';
+    ctx.font = `700 30px ${ARABIC_FONT_FAMILY}`;
+    ctx.fillText('لا يوجد ترتيب مسجل حتى الآن', width / 2, listTop + 76);
+    ctx.fillStyle = 'rgba(232,239,248,0.66)';
+    ctx.font = `500 21px ${ARABIC_FONT_FAMILY}`;
+    ctx.fillText('سيظهر الترتيب تلقائيًا بعد استخدام الرومات المؤقتة', width / 2, listTop + 126);
+  } else {
+    entries.forEach((entry, index) => {
+      const { ownerName, roomName, durationText } = resolveEntry(entry);
+      const x = 94;
+      const y = listTop + index * (rowHeight + rowGap);
+      const rowWidth = width - 188;
+      const isFirst = index === 0;
+      const rowGradient = ctx.createLinearGradient(x, y, x + rowWidth, y + rowHeight);
+      rowGradient.addColorStop(0, mixHexColors(accentPanel, '#ffffff', isFirst ? 0.10 : 0.045));
+      rowGradient.addColorStop(0.58, accentPanel);
+      rowGradient.addColorStop(1, accentDeep);
+
+      // قاعدة وظل منخفضان بشكل موحد؛ العمق خفيف حتى تبقى المعلومات هي الأوضح.
+      drawRoundedRect(ctx, x, y + 4, rowWidth, rowHeight, 18, accentDeep,
+        { color: 'rgba(0,0,0,0.30)', blur: 10, x: 0, y: 7 }, toRgba(accent, 0.15));
+      drawRoundedRect(ctx, x, y, rowWidth, rowHeight, 18, rowGradient, null, 'rgba(255,255,255,0.085)');
+      drawRoundedRect(ctx, x + 3, y + 10, 4, rowHeight - 20, 2, toRgba(accent, isFirst ? 0.88 : 0.48));
+
+      const badgeX = 158;
+      const badgeY = y + rowHeight / 2;
+      const badgeColor = index < 3 ? mixHexColors(accent, '#ffffff', [0.22, 0.12, 0.06][index]) : accentDeep;
+      ctx.beginPath();
+      ctx.arc(badgeX, badgeY, 22, 0, Math.PI * 2);
+      ctx.fillStyle = toRgba(badgeColor, index < 3 ? 0.92 : 0.80);
+      ctx.fill();
+      ctx.strokeStyle = toRgba(accentBright, index < 3 ? 0.58 : 0.28);
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = index < 3 ? '#101722' : 'rgba(245,248,252,0.86)';
+      ctx.font = `800 17px ${LATIN_FONT_FAMILY}`;
+      ctx.fillText(String(index + 1).padStart(2, '0'), badgeX, badgeY + 1);
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#f8fafc';
+      const ownerSize = fitTextSize(ctx, ownerName, 770, 25, 18, ARABIC_FONT_FAMILY, '700');
+      ctx.font = `700 ${ownerSize}px ${ARABIC_FONT_FAMILY}`;
+      ctx.fillText(clampText(ctx, ownerName, 770), 220, y + 27);
+      ctx.fillStyle = 'rgba(226,234,244,0.64)';
+      ctx.font = `500 ${fitTextSize(ctx, roomName, 770, 17, 14, ARABIC_FONT_FAMILY, '500')}px ${ARABIC_FONT_FAMILY}`;
+      ctx.fillText(clampText(ctx, roomName, 770), 222, y + 53);
+
+      drawRoundedRect(ctx, 1194, y + 14, 278, 44, 16, toRgba(accent, 0.13), null, toRgba(accentBright, 0.24));
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(248,250,253,0.92)';
+      ctx.font = `700 ${fitTextSize(ctx, durationText, 246, 18, 14, LATIN_FONT_FAMILY, '700')}px ${LATIN_FONT_FAMILY}`;
+      ctx.fillText(durationText, 1333, y + 36);
+    });
+  }
+
+  const footerY = height - 48;
+  const footerRule = ctx.createLinearGradient(100, footerY - 22, width - 100, footerY - 22);
+  footerRule.addColorStop(0, toRgba(accent, 0.26));
+  footerRule.addColorStop(0.5, 'rgba(255,255,255,0.08)');
+  footerRule.addColorStop(1, toRgba(accent, 0.26));
+  ctx.fillStyle = footerRule;
+  ctx.fillRect(100, footerY - 23, width - 200, 1);
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'right';
+  const updatedAt = new Intl.DateTimeFormat('ar-SA', {
+    timeZone: 'Asia/Riyadh', hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'short'
+  }).format(new Date());
+  ctx.fillText(`آخر تحديث: ${updatedAt}`, width - 108, footerY);
+
+  return canvas.toBuffer('image/png');
+}
 function getTopBoardChannelPermissionError(channel, guildMember) {
   if (!channel?.isTextBased?.()) return '❌ روم التوب يجب أن يكون رومًا نصيًا صالحًا.';
   if (!guildMember?.permissionsIn) return '❌ تعذر التحقق من صلاحيات البوت داخل روم التوب.';
@@ -1556,7 +1605,6 @@ function getTopBoardChannelPermissionError(channel, guildMember) {
   const required = [
     PermissionsBitField.Flags.ViewChannel,
     PermissionsBitField.Flags.SendMessages,
-    PermissionsBitField.Flags.EmbedLinks,
     PermissionsBitField.Flags.AttachFiles
   ];
   const missing = permissions.missing(required);
@@ -1576,18 +1624,42 @@ async function refreshTopVoiceMessage(guild, preferredChannel = null) {
   const permissionError = getTopBoardChannelPermissionError(targetChannel, guild.members.me);
   if (permissionError) return { error: permissionError };
 
-  const { embed, separatorAsset } = createTopVoiceEmbed(guild);
-  const files = separatorAsset
-    ? [new AttachmentBuilder(separatorAsset.buffer, { name: separatorAsset.attachmentName })]
-    : [];
-  const message = await targetChannel.send({ embeds: [embed], files, components: [] }).catch(() => null);
-  if (!message) return { error: '❌ تعذر إرسال رسالة التوب في الروم المحدد.' };
-
   const previousChannel = previousChannelId ? guild.channels.cache.get(previousChannelId) || await guild.channels.fetch(previousChannelId).catch(() => null) : null;
   const previousMessage = previousChannel?.isTextBased?.() && previousMessageId
     ? await previousChannel.messages.fetch(previousMessageId).catch(() => null)
     : null;
-  if (previousMessage && previousMessage.id !== message.id) await previousMessage.delete().catch(error => console.error('[temp] Failed to delete previous top message:', error));
+  const imageBuffer = await createTopVoiceCanvas(guild);
+  const imageName = `temp-voice-top-${guild.id}.png`;
+  const imageAttachment = new AttachmentBuilder(imageBuffer, { name: imageName });
+
+  let message = null;
+  if (previousMessage && previousChannelId === targetChannel.id) {
+    message = await previousMessage.edit({
+      content: '',
+      embeds: [],
+      attachments: [],
+      files: [imageAttachment],
+      components: []
+    }).catch(error => {
+      console.error('[temp] Failed to edit existing top voice board:', error);
+      return null;
+    });
+    if (!message) return { error: '❌ تعذر تحديث صورة لوحة التوب الحالية؛ لم يتم إنشاء رسالة جديدة لتجنب التكرار.' };
+  } else {
+    message = await targetChannel.send({
+      content: '',
+      embeds: [],
+      files: [imageAttachment],
+      components: []
+    }).catch(error => {
+      console.error('[temp] Failed to send top voice board:', error);
+      return null;
+    });
+    if (!message) return { error: '❌ تعذر إرسال صورة لوحة التوب في الروم المحدد.' };
+    if (previousMessage && previousMessage.id !== message.id) {
+      await previousMessage.delete().catch(error => console.error('[temp] Failed to delete previous top message:', error));
+    }
+  }
 
   config.topMessageId = message.id;
   config.topChannelId = targetChannel.id;
@@ -1636,10 +1708,10 @@ function finalizeRoomPresenceSessions(guildId, ownerId, roomRecord, roomChannel,
 }
 
 async function getGuildAccent(guild) {
-  if (!guild) return colorManager.getColor() || '#5865F2';
+  if (!guild) return enhanceControlCardColor(colorManager.getColor() || '#5865F2');
   const cached = guildAccentCache.get(guild.id);
   if (cached && Date.now() - cached.at < 60 * 60 * 1000) return cached.color;
-  const fallback = colorManager.getColor() || '#5865F2';
+  const fallback = enhanceControlCardColor(colorManager.getColor() || '#5865F2');
   const iconUrl = guild.iconURL({ extension: 'png', size: 128 });
   if (!iconUrl) return fallback;
   try {
@@ -1648,18 +1720,35 @@ async function getGuildAccent(guild) {
     const sampleCtx = sample.getContext('2d');
     sampleCtx.drawImage(image, 0, 0, 32, 32);
     const pixels = sampleCtx.getImageData(0, 0, 32, 32).data;
-    let r = 0, g = 0, b = 0, count = 0;
+    let r = 0, g = 0, b = 0, weightTotal = 0;
+    let neutralR = 0, neutralG = 0, neutralB = 0, neutralCount = 0;
     for (let i = 0; i < pixels.length; i += 4) {
       const alpha = pixels[i + 3];
       if (alpha < 120) continue;
-      r += pixels[i];
-      g += pixels[i + 1];
-      b += pixels[i + 2];
-      count++;
+      const red = pixels[i];
+      const green = pixels[i + 1];
+      const blue = pixels[i + 2];
+      neutralR += red;
+      neutralG += green;
+      neutralB += blue;
+      neutralCount++;
+
+      const maximum = Math.max(red, green, blue);
+      const minimum = Math.min(red, green, blue);
+      const saturation = maximum === 0 ? 0 : (maximum - minimum) / maximum;
+      if (saturation < 0.10 || maximum < 28 || minimum > 248) continue;
+      const weight = 0.45 + (saturation * 1.8);
+      r += red * weight;
+      g += green * weight;
+      b += blue * weight;
+      weightTotal += weight;
     }
-    const color = count
-      ? `#${[r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v / count))).toString(16).padStart(2, '0')).join('')}`
-      : fallback;
+    const rawColor = weightTotal > 0
+      ? rgbToHex({ r: r / weightTotal, g: g / weightTotal, b: b / weightTotal })
+      : neutralCount > 0
+        ? rgbToHex({ r: neutralR / neutralCount, g: neutralG / neutralCount, b: neutralB / neutralCount })
+        : fallback;
+    const color = enhanceControlCardColor(rawColor);
     guildAccentCache.set(guild.id, { color, at: Date.now() });
     return color;
   } catch {
@@ -1711,6 +1800,53 @@ function normalizeControlCardColorInput(color) {
   return parsed ? rgbToHex(parsed) : null;
 }
 
+function enhanceControlCardColor(color) {
+  const parsed = parseCssColor(color);
+  if (!parsed) return '#5865F2';
+
+  const red = parsed.r / 255;
+  const green = parsed.g / 255;
+  const blue = parsed.b / 255;
+  const maximum = Math.max(red, green, blue);
+  const minimum = Math.min(red, green, blue);
+  const delta = maximum - minimum;
+  let hue = 0;
+  let saturation = 0;
+  let lightness = (maximum + minimum) / 2;
+
+  if (delta > 0) {
+    saturation = delta / (1 - Math.abs((2 * lightness) - 1));
+    if (maximum === red) hue = (((green - blue) / delta) % 6) * 60;
+    else if (maximum === green) hue = (((blue - red) / delta) + 2) * 60;
+    else hue = (((red - green) / delta) + 4) * 60;
+    if (hue < 0) hue += 360;
+  }
+
+  if (saturation < 0.035) {
+    lightness = Math.max(0.28, Math.min(0.76, lightness));
+  } else {
+    saturation = Math.max(0.24, Math.min(0.96, (saturation * 1.24) + 0.025));
+    lightness = Math.max(0.30, Math.min(0.68, (lightness * 0.91) + 0.035));
+  }
+
+  const chroma = (1 - Math.abs((2 * lightness) - 1)) * saturation;
+  const secondary = chroma * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const offset = lightness - (chroma / 2);
+  let output;
+  if (hue < 60) output = { r: chroma, g: secondary, b: 0 };
+  else if (hue < 120) output = { r: secondary, g: chroma, b: 0 };
+  else if (hue < 180) output = { r: 0, g: chroma, b: secondary };
+  else if (hue < 240) output = { r: 0, g: secondary, b: chroma };
+  else if (hue < 300) output = { r: secondary, g: 0, b: chroma };
+  else output = { r: chroma, g: 0, b: secondary };
+
+  return rgbToHex({
+    r: (output.r + offset) * 255,
+    g: (output.g + offset) * 255,
+    b: (output.b + offset) * 255
+  });
+}
+
 function mixHexColors(primary, secondary, ratio = 0.5) {
   const first = parseCssColor(primary);
   const second = parseCssColor(secondary);
@@ -1735,7 +1871,7 @@ async function resolveControlCardAccent(guild) {
   const config = guild ? getGuildConfig(guild.id) : null;
   if (config?.controlCardColorMode === 'custom') {
     const custom = normalizeControlCardColorInput(config.controlCardCustomColor);
-    if (custom) return custom;
+    if (custom) return enhanceControlCardColor(custom);
   }
   return getGuildAccent(guild);
 }
@@ -1796,9 +1932,7 @@ function createSettingsEmbed(guild, actorId) {
       `**Log Room:** ${formatChannelReference(config.logChannelId)}`,
       `**Music Bot Room:** ${formatChannelReference(config.musicChannelId)}`,
       `**Top Board:** ${formatChannelReference(config.topChannelId)}`,
-      `**Top Divider Image:** ${config.topSeparatorImage?.fileName ? '**محفوظة**' : '**غير مرفوعة**'}`,
-      `**Support Category:** ${config.supportCategoryId ? `<#${config.supportCategoryId}>` : '**غير محددة**'}`,
-      `**Support Lobby:** ${config.supportLobbyChannelId ? `<#${config.supportLobbyChannelId}>` : '**غير منشأة**'}`,
+      `**Top Canvas Decoration:** ${config.topSeparatorImage?.fileName ? '**محفوظة**' : '**غير مرفوعة**'}`,
       `**Controller Card Color:** ${getControlCardColorSummary(config)}`,
       `**Auto Clean:** ${boolText(config.autoCleanEnabled)} — ${formatDuration(config.autoCleanIntervalMs)}`,
       `**Room Lifetime:** ${formatDuration(config.maxRoomAgeMs)}`,
@@ -1840,8 +1974,7 @@ function buildSettingsRows(userId) {
     new ActionRowBuilder().addComponents(
       makeSettingsButton('controls'),
       makeSettingsButton('refresh'),
-      makeSettingsButton('close'),
-      makeSettingsButton('support')
+      makeSettingsButton('close')
     )
   ];
 }
@@ -2068,60 +2201,42 @@ async function buildGeneralControlCard(guild) {
   }
 
   const width = 1600;
-  const height = 1040;
+  const height = 1200;
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext('2d');
   const accent = await resolveControlCardAccent(guild);
-  const accentSoft = mixHexColors(accent, '#ffffff', 0.24);
-  const accentDeep = mixHexColors(accent, '#08101f', 0.7);
-  const accentGlow = mixHexColors(accent, '#dfe8ff', 0.32);
-  const accentPanel = mixHexColors(accent, '#111a2d', 0.48);
-  const accentGlass = mixHexColors(accent, '#f7fbff', 0.42);
 
-  const background = ctx.createLinearGradient(0, 0, width, height);
-  background.addColorStop(0, '#060918');
-  background.addColorStop(0.36, '#0c1628');
-  background.addColorStop(0.78, accentDeep);
-  background.addColorStop(1, '#080c17');
+  // Keep the canvas neutral so any configured accent color remains compatible.
+  const background = ctx.createLinearGradient(0, 0, 0, height);
+  background.addColorStop(0, '#111318');
+  background.addColorStop(0.5, '#1a1b21');
+  background.addColorStop(1, '#101116');
   ctx.fillStyle = background;
   ctx.fillRect(0, 0, width, height);
 
-  const glow = ctx.createRadialGradient(width * 0.76, height * 0.16, 80, width * 0.76, height * 0.16, 520);
-  glow.addColorStop(0, toRgba(accentGlow, 0.24));
-  glow.addColorStop(0.32, toRgba(accent, 0.1));
-  glow.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = glow;
+  const ambientGlow = ctx.createRadialGradient(width * 0.55, height * 0.2, 80, width * 0.55, height * 0.2, 640);
+  ambientGlow.addColorStop(0, 'rgba(255,255,255,0.045)');
+  ambientGlow.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = ambientGlow;
   ctx.fillRect(0, 0, width, height);
 
-  const edgeGlowLeft = ctx.createRadialGradient(120, height - 120, 40, 120, height - 120, 260);
-  edgeGlowLeft.addColorStop(0, toRgba(accentSoft, 0.18));
-  edgeGlowLeft.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = edgeGlowLeft;
-  ctx.fillRect(0, 0, width, height);
-
-  const edgeGlowRight = ctx.createRadialGradient(width - 140, 120, 30, width - 140, 120, 240);
-  edgeGlowRight.addColorStop(0, toRgba(accentSoft, 0.16));
-  edgeGlowRight.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = edgeGlowRight;
-  ctx.fillRect(0, 0, width, height);
-
-  const panelAccentGlow = ctx.createLinearGradient(74, 308, width - 74, height - 84);
-  panelAccentGlow.addColorStop(0, toRgba(accentPanel, 0.06));
-  panelAccentGlow.addColorStop(0.5, toRgba(accentGlow, 0.1));
-  panelAccentGlow.addColorStop(1, toRgba(accentPanel, 0.05));
-  ctx.fillStyle = panelAccentGlow;
+  const panelAmbient = ctx.createLinearGradient(74, 308, width - 74, height - 84);
+  panelAmbient.addColorStop(0, 'rgba(255,255,255,0.012)');
+  panelAmbient.addColorStop(0.5, 'rgba(255,255,255,0.035)');
+  panelAmbient.addColorStop(1, 'rgba(255,255,255,0.012)');
+  ctx.fillStyle = panelAmbient;
   ctx.fillRect(80, 312, width - 160, height - 400);
 
   const glassSheen = ctx.createLinearGradient(120, 80, width - 120, height - 120);
   glassSheen.addColorStop(0, 'rgba(255,255,255,0.075)');
-  glassSheen.addColorStop(0.22, toRgba(accentGlass, 0.03));
+  glassSheen.addColorStop(0.22, 'rgba(255,255,255,0.025)');
   glassSheen.addColorStop(0.58, 'rgba(255,255,255,0.012)');
   glassSheen.addColorStop(1, 'rgba(255,255,255,0)');
 
-  drawRoundedRect(ctx, 34, 34, width - 68, height - 68, 40, 'rgba(7,11,24,0.5)', { color: toRgba(accent, 0.12), blur: 54, x: 0, y: 18 }, 'rgba(255,255,255,0.07)');
+  drawRoundedRect(ctx, 34, 34, width - 68, height - 68, 40, 'rgba(7,8,11,0.5)', { color: 'rgba(0,0,0,0.42)', blur: 54, x: 0, y: 18 }, 'rgba(255,255,255,0.085)');
   drawRoundedRect(ctx, 40, 40, width - 80, height - 80, 36, glassSheen, null, null);
-  drawRoundedRect(ctx, 58, 58, width - 116, 220, 34, 'rgba(255,255,255,0.062)', { color: toRgba(accentSoft, 0.12), blur: 18, x: 0, y: -4 }, 'rgba(255,255,255,0.11)');
-  drawRoundedRect(ctx, 74, 308, width - 148, height - 392, 32, 'rgba(255,255,255,0.03)', { color: toRgba(accent, 0.1), blur: 28, x: 0, y: 12 }, 'rgba(255,255,255,0.078)');
+  drawRoundedRect(ctx, 58, 58, width - 116, 220, 34, 'rgba(255,255,255,0.062)', { color: 'rgba(0,0,0,0.22)', blur: 18, x: 0, y: -4 }, 'rgba(255,255,255,0.12)');
+  drawRoundedRect(ctx, 74, 308, width - 148, height - 392, 32, 'rgba(255,255,255,0.03)', { color: 'rgba(0,0,0,0.28)', blur: 28, x: 0, y: 12 }, 'rgba(255,255,255,0.10)');
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -2134,11 +2249,7 @@ async function buildGeneralControlCard(guild) {
   ctx.fillText(cardTitle, width / 2, 168);
   ctx.shadowBlur = 0;
 
-  const layoutRows = [
-    ['open', 'lock', 'show', 'hide'],
-    ['rename', 'limit', 'allow', 'reject'],
-    ['region', 'invite', 'admin', 'music', 'transfer']
-  ];
+  const layoutRows = CONTROL_LAYOUT_ROWS;
   const visibleKeys = layoutRows.flat();
   const panelX = 74;
   const panelY = 308;
@@ -2176,16 +2287,17 @@ async function buildGeneralControlCard(guild) {
       const y = contentTop + rowIndex * (boxHeight + gapY);
 
       drawRoundedRect(ctx, x, y, boxWidth, boxHeight, 28, 'rgba(255,255,255,0.065)', { color: 'rgba(0,0,0,0.18)', blur: 18, x: 0, y: 12 }, 'rgba(255,255,255,0.1)');
-      drawRoundedRect(ctx, x + englishPanelX, y + 14, englishPanelWidth, boxHeight - 28, 22, 'rgba(255,255,255,0.13)', { color: toRgba(accentSoft, 0.08), blur: 9, x: 0, y: -2 }, 'rgba(255,255,255,0.15)');
+      drawRoundedRect(ctx, x + englishPanelX, y + 14, englishPanelWidth, boxHeight - 28, 22, accent, { color: toRgba(accent, 0.42), blur: 14, x: 0, y: -2 }, toRgba(accent, 0.95));
 
       const buttonGlow = ctx.createLinearGradient(x + englishPanelX, y + 14, x + englishPanelX + englishPanelWidth, y + boxHeight - 14);
-      buttonGlow.addColorStop(0, toRgba(accentGlow, 0.18));
-      buttonGlow.addColorStop(1, 'rgba(255,255,255,0.045)');
-      drawRoundedRect(ctx, x + englishPanelX + 6, y + 20, englishPanelWidth - 12, boxHeight - 40, 18, buttonGlow, null, 'rgba(255,255,255,0.08)');
+      buttonGlow.addColorStop(0, 'rgba(255,255,255,0.16)');
+      buttonGlow.addColorStop(0.5, 'rgba(255,255,255,0.035)');
+      buttonGlow.addColorStop(1, 'rgba(0,0,0,0.10)');
+      drawRoundedRect(ctx, x + englishPanelX + 6, y + 20, englishPanelWidth - 12, boxHeight - 40, 18, buttonGlow, null, 'rgba(255,255,255,0.24)');
 
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = '#211824';
       ctx.shadowColor = 'rgba(0,0,0,0.26)';
       ctx.shadowBlur = 10;
       ctx.font = `800 ${uniformEnglishSize}px ${LATIN_FONT_FAMILY}`;
@@ -2263,13 +2375,7 @@ function buildGeneralControlRows(guildId) {
     .setEmoji(CONTROL_META[key].emoji)
     .setStyle(getTempButtonStyle(key));
 
-  const rowDefinitions = [
-    ['open', 'lock', 'show', 'hide'],
-    ['rename', 'limit', 'allow', 'reject'],
-    ['region', 'invite', 'admin', 'music', 'transfer']
-  ];
-
-  for (const keys of rowDefinitions) {
+  for (const keys of CONTROL_LAYOUT_ROWS) {
     const buttons = keys.filter(enabled).map(createButton);
     if (buttons.length) rows.push(new ActionRowBuilder().addComponents(buttons));
   }
@@ -2521,94 +2627,6 @@ async function createOrMoveToTempRoom(member) {
   });
   return roomChannel;
 
-  });
-}
-
-async function createOrMoveToSupportRoom(member, enteredLobbyId) {
-  return runSerialized(`support:create:${member.guild.id}`, async () => {
-    const guild = member.guild;
-    const config = getGuildConfig(guild.id);
-    if (!config.supportCategoryId || !config.supportLobbyChannelId) return null;
-    // Use the channel ID from the gateway event: GuildMember.voice can briefly lag
-    // behind voiceStateUpdate, especially while another Support room is being created.
-    if (enteredLobbyId && enteredLobbyId !== config.supportLobbyChannelId) return null;
-
-    const category = guild.channels.cache.get(config.supportCategoryId)
-      || await guild.channels.fetch(config.supportCategoryId).catch(() => null);
-    if (!category || category.type !== ChannelType.GuildCategory) return null;
-
-    config.supportRooms ||= {};
-    const activeNumbers = new Set();
-    for (const [channelId, storedNumber] of Object.entries(config.supportRooms)) {
-      const activeChannel = guild.channels.cache.get(channelId)
-        || await guild.channels.fetch(channelId).catch(() => null);
-      if (activeChannel) activeNumbers.add(Number(storedNumber) || Number(activeChannel.name.match(/^Support (\d+)$/i)?.[1]) || 0);
-      else delete config.supportRooms[channelId];
-    }
-    let number = 1;
-    while (activeNumbers.has(number)) number++;
-
-    let supportRoom;
-    try {
-      const permissionOverwrites = category.permissionOverwrites.cache.map(overwrite => ({
-        id: overwrite.id,
-        type: overwrite.type,
-        allow: overwrite.allow.bitfield,
-        deny: overwrite.deny.bitfield
-      }));
-      const upsertOverwrite = (id, type, allow, deny) => {
-        const index = permissionOverwrites.findIndex(overwrite => overwrite.id === id);
-        const overwrite = { id, type, allow, deny };
-        if (index === -1) permissionOverwrites.push(overwrite);
-        else permissionOverwrites[index] = overwrite;
-      };
-      // Hide the channel from @everyone, preserve category role access (staff),
-      // and explicitly grant access to the requester and this bot.
-      upsertOverwrite(guild.id, 0, [], ['ViewChannel', 'Connect']);
-      upsertOverwrite(member.id, 1, ['ViewChannel', 'Connect'], []);
-      if (guild.members.me) {
-        upsertOverwrite(guild.members.me.id, 1, ['ViewChannel', 'Connect', 'ManageChannels', 'MoveMembers'], []);
-      }
-
-      supportRoom = await guild.channels.create({
-        name: `Support ${number}`,
-        type: ChannelType.GuildVoice,
-        parent: category.id,
-        permissionOverwrites,
-        reason: `Temporary Support room for ${member.user.tag}`
-      });
-      config.supportRooms[supportRoom.id] = number;
-      scheduleSave();
-      await member.voice.setChannel(supportRoom, 'Move member from Support lobby to their temporary Support room');
-      return supportRoom;
-    } catch (error) {
-      if (supportRoom) {
-        delete config.supportRooms[supportRoom.id];
-        scheduleSave();
-        await supportRoom.delete('Failed to move member into temporary Support room').catch(() => {});
-      }
-      console.error(`[temp] Failed to create/move Support room for ${member.id} in guild ${guild.id}:`, {
-        code: error?.code,
-        message: error?.message,
-        categoryId: config.supportCategoryId,
-        lobbyId: config.supportLobbyChannelId
-      }, error);
-      return null;
-    }
-  });
-}
-
-async function cleanupEmptySupportRoom(guild, channelId) {
-  return runSerialized(`support:cleanup:${guild.id}:${channelId}`, async () => {
-    const config = getGuildConfig(guild.id);
-    if (!config.supportRooms?.[channelId]) return false;
-    const channel = guild.channels.cache.get(channelId)
-      || await guild.channels.fetch(channelId).catch(() => null);
-    if (channel && channel.members?.size > 0) return false;
-    delete config.supportRooms[channelId];
-    scheduleSave();
-    if (channel) await channel.delete('Temporary Support room became empty');
-    return true;
   });
 }
 
@@ -3021,17 +3039,6 @@ async function handleVoiceStateUpdate(oldState, newState) {
   const guild = newState.guild;
   const config = getGuildConfig(guild.id);
 
-  if (newState.channelId && newState.channelId === config.supportLobbyChannelId && oldState.channelId !== config.supportLobbyChannelId) {
-    await createOrMoveToSupportRoom(newState.member, newState.channelId).catch(error => {
-      console.error(`[temp] Support lobby entry handler failed for ${newState.member.id}:`, error);
-    });
-  }
-  if (oldState.channelId && oldState.channelId !== newState.channelId && config.supportRooms?.[oldState.channelId]) {
-    await cleanupEmptySupportRoom(guild, oldState.channelId).catch(error => {
-      console.error(`[temp] Failed to clean empty Support room ${oldState.channelId}:`, error);
-    });
-  }
-
   if (newState.channelId && newState.channelId === config.creatorChannelId) {
     await createOrMoveToTempRoom(newState.member);
   }
@@ -3244,22 +3251,6 @@ async function handleSettingsButton(interaction) {
     return true;
   }
 
-  if (action === 'temp_settings_support') {
-    await interaction.reply({
-      content: '**اختر الكاتوقري التي ستُنشأ بداخلها ردهة Support وغرف الدعم المؤقتة.**',
-      components: [new ActionRowBuilder().addComponents(
-        new ChannelSelectMenuBuilder()
-          .setCustomId(`temp_settings_support_category_select:${userId}`)
-          .setPlaceholder('اختر كاتوقري الدعم')
-          .setChannelTypes(ChannelType.GuildCategory)
-          .setMinValues(1)
-          .setMaxValues(1)
-      )],
-      ephemeral: true
-    }).catch(() => {});
-    return true;
-  }
-
   if (action === 'temp_settings_control') {
     await interaction.reply({
       content: '**اختر روم التحكم النصي العام. سيتم فيه تثبيت رسالة تحكم واحدة فقط للجميع.**',
@@ -3315,7 +3306,7 @@ async function handleSettingsButton(interaction) {
       channelId: interaction.channelId,
       requestedAt: Date.now()
     };
-    await replyEphemeral(interaction, '🖼️ أرسل الآن صورة الخط الفاصل كمرفق أو كرابط مباشر داخل هذه الروم. يمكنك أيضًا إرسال `remove` أو `حذف` لإزالة الصورة الحالية..');
+    await replyEphemeral(interaction, '🖼️ أرسل صورة تزيينية اختيارية لخلفية لوحة Canvas كمرفق أو كرابط مباشر، أو أرسل `remove` / `حذف` للمتابعة بدونها.');
     return true;
   }
 
@@ -3526,46 +3517,6 @@ async function handleSettingsSelect(interaction) {
     return true;
   }
 
-  if (action === 'temp_settings_support_category_select') {
-    const categoryId = interaction.values[0];
-    const category = interaction.guild.channels.cache.get(categoryId)
-      || await interaction.guild.channels.fetch(categoryId).catch(() => null);
-    if (!category || category.type !== ChannelType.GuildCategory) {
-      await interaction.update({ content: '❌ لم أتمكن من العثور على الكاتوقري المحددة.', components: [] }).catch(() => {});
-      return true;
-    }
-    const previousCategoryId = config.supportCategoryId;
-    const previousLobbyId = config.supportLobbyChannelId;
-    let lobby = previousLobbyId
-      ? interaction.guild.channels.cache.get(previousLobbyId) || await interaction.guild.channels.fetch(previousLobbyId).catch(() => null)
-      : null;
-    try {
-      if (lobby) {
-        if (lobby.name !== 'Support...') await lobby.setName('Support...');
-        if (lobby.parentId !== category.id) await lobby.setParent(category.id);
-      } else {
-        lobby = await interaction.guild.channels.create({
-          name: 'Support...',
-          type: ChannelType.GuildVoice,
-          parent: category.id,
-          reason: `Temp Support lobby configured by ${interaction.user.tag}`
-        });
-      }
-      config.supportCategoryId = category.id;
-      config.supportLobbyChannelId = lobby.id;
-      scheduleSave();
-      await interaction.update({ content: `✅ تم إعداد نظام الدعم. ادخل ردهة <#${lobby.id}> لإنشاء غرفة Support خاصة بك.`, components: [] }).catch(() => {});
-      await updateSettingsPanelMessage(interaction.guild, userId);
-    } catch (error) {
-      config.supportCategoryId = previousCategoryId;
-      config.supportLobbyChannelId = previousLobbyId;
-      scheduleSave();
-      console.error('[temp] Failed to configure Support lobby:', error);
-      await interaction.update({ content: `❌ تعذر إنشاء ردهة Support. تحقق من صلاحيات إدارة القنوات.\n\`${String(error?.message || error).slice(0, 250)}\``, components: [] }).catch(() => {});
-    }
-    return true;
-  }
-
   if (action === 'temp_settings_control_select') {
     config.controlChannelId = interaction.values[0];
     config.controlMessageId = null;
@@ -3624,15 +3575,15 @@ async function handleSettingsSelect(interaction) {
     const selectedChannel = interaction.guild.channels.cache.get(interaction.values[0]) || await interaction.guild.channels.fetch(interaction.values[0]).catch(() => null);
     const topResult = await refreshTopVoiceMessage(interaction.guild, selectedChannel);
     if (!topResult?.message) {
-      await interaction.update({ content: topResult?.error || '❌ تم حفظ صورة الخط ولكن تعذر إرسال رسالة التوب في الروم المحدد.', components: [] }).catch(error => console.error('[temp] Failed to update top settings select failure message:', error));
+      await interaction.update({ content: topResult?.error || '❌ تعذر تحديث صورة لوحة التوب في الروم المحدد.', components: [] }).catch(error => console.error('[temp] Failed to update top settings select failure message:', error));
       return true;
     }
 
-    await interaction.update({ content: `✅ تم حفظ صورة الخط وإرسال لوحة التوب الجديدة في <#${interaction.values[0]}>.`, components: [] }).catch(error => console.error('[temp] Failed to update top settings select success message:', error));
+    await interaction.update({ content: `✅ تم تحديث صورة لوحة التوب في <#${interaction.values[0]}>.`, components: [] }).catch(error => console.error('[temp] Failed to update top settings select success message:', error));
     await updateSettingsPanelMessage(interaction.guild, userId);
     await sendTempLog(interaction.guild, {
       title: '🏆 **تحديث لوحة التوب**',
-      description: '**تم حفظ صورة الخط الفاصل وتحديد روم لوحة التوب وإعادة إرسال الرسالة.**',
+      description: '**تم حفظ إعداد الصورة التزيينية وتحديد روم لوحة التوب وتحديث الرسالة الموجودة.**',
       fields: [
         { name: '**المنفذ**', value: `<@${interaction.user.id}>`, inline: true },
         { name: '**روم التوب**', value: `<#${interaction.values[0]}>`, inline: true },
@@ -3974,37 +3925,62 @@ async function performGeneralAction(interaction, action, resolverResult = null) 
   }
 
   if (action === 'temp_room_music') {
-    const result = await ensureMusicBotInVoiceRoom(guild, roomChannel, { reason: 'Move music bot from configured source to temp room' });
-    if (!result.ok) {
-      const errors = {
-        MUSIC_CHANNEL_NOT_CONFIGURED: '❌ لم يتم تحديد musicChannelId في إعدادات temp بعد.',
-        INVALID_MUSIC_CHANNEL: '❌ روم musicChannelId المحدد غير صالح حالياً.',
-        MISSING_PERMISSIONS: `❌ لا يملك البوت الصلاحيات المطلوبة لنقل بوت الميوزك: ${result.error}`,
-        MUSIC_BOT_NOT_FOUND: 'ℹ️ لم يتم العثور على بوت أغاني معروف داخل musicChannelId المحدد.',
-        AMBIGUOUS_SOURCE_BOTS: '❌ يوجد أكثر من بوت أغاني معروف في روم المصدر؛ لن يتم اختيار بوت عشوائياً.',
-        AMBIGUOUS_TARGET_BOTS: '❌ يوجد أكثر من بوت أغاني داخل الروم؛ لن يتم تغيير أي بوت.',
-        TARGET_IS_MUSIC_CHANNEL: 'ℹ️ الروم الهدف هو musicChannelId نفسه.',
-        MOVE_FAILED: '❌ تعذر سحب بوت الأغاني إلى الروم حالياً.'
-      };
-      await editEphemeral(interaction, errors[result.code] || '❌ تعذر تنفيذ Music بأمان حالياً.');
+    const config = getGuildConfig(guild.id);
+    if (!config.musicChannelId) {
+      await editEphemeral(interaction, '❌ لم يتم تحديد روم بوتات الميوزك من إعدادات temp بعد.');
+      return true;
+    }
+    const sourceChannel = guild.channels.cache.get(config.musicChannelId) || await guild.channels.fetch(config.musicChannelId).catch(() => null);
+    if (!sourceChannel?.isVoiceBased?.()) {
+      await editEphemeral(interaction, '❌ روم بوتات الميوزك المحدد غير صالح حالياً.');
+      return true;
+    }
+    const existingBot = roomChannel.members.find(member => member.user.bot);
+    if (existingBot) {
+      await editEphemeral(interaction, `ℹ️ يوجد بالفعل بوت داخل الروم: ${existingBot.user.username}.`);
+      return true;
+    }
+    const sourceBots = [...(sourceChannel.members?.values?.() || [])]
+      .filter(member => member?.user?.bot && member.voice?.channelId === sourceChannel.id);
+    const preferredMusicBots = sourceBots.filter(member => {
+      const signature = [
+        member.user.username,
+        member.user.globalName,
+        member.displayName,
+        member.nickname,
+        member.user.tag
+      ].filter(Boolean).join(' ');
+      return /music|song|player|luna|hydra|probot|vexera|chip|rythm|tunes|radio/i.test(signature);
+    });
+    const musicBot = preferredMusicBots[0] || sourceBots[0] || null;
+    if (!musicBot) {
+      await editEphemeral(interaction, 'ℹ️ لم يتم العثور على بوت أغاني داخل روم الميوزك المحدد.');
+      return true;
+    }
+    const moved = await musicBot.voice.setChannel(roomChannel).then(() => true).catch(() => false);
+    if (!moved) {
+      await editEphemeral(interaction, `❌ تعذر سحب بوت الأغاني ${musicBot.user.username} إلى الروم حالياً.`);
       return true;
     }
 
-    const musicBot = result.musicBot;
-    const nicknameSyncOk = result.nicknameSync?.failed === 0;
-    await editEphemeral(interaction, result.alreadyPresent
-      ? `ℹ️ بوت الأغاني ${musicBot.user.username} موجود بالفعل في الروم.${nicknameSyncOk ? ' وتمت مزامنة الاسم.' : ''}`
-      : `✅ تم سحب بوت الأغاني ${musicBot.user.username} إلى الروم.${nicknameSyncOk ? ' وتمت مزامنة الاسم بنجاح.' : ' لكن فشل تغيير الاسم إلى اسم الروم.'}`);
+    const nicknameSync = await syncMusicBotNicknameForRoom(guild, roomChannel, 'Sync music bot nickname with temp room name');
+    const nicknameSyncOk = nicknameSync.failed === 0;
+
+    if (!nicknameSyncOk && typeof roomChannel.send === 'function') {
+      await roomChannel.send(`❌ فشل تغيير اسم بوت الميوزك **${musicBot.user.username}** ليطابق اسم الروم **${roomChannel.name}**.`).catch(() => {});
+    }
+
+    await editEphemeral(interaction, `✅ تم سحب بوت الأغاني ${musicBot.user.username} إلى الروم.${nicknameSyncOk ? ' وتمت مزامنة الاسم بنجاح.' : ' لكن فشل تغيير الاسم إلى اسم الروم.'}`);
     await logTempRoomState(guild, {
       title: '🎵 **سحب بوت أغاني**',
-      description: result.alreadyPresent ? '**بوت الأغاني موجود بالفعل في الروم المؤقت.**' : '**تم تنفيذ محاولة سحب بوت أغاني إلى الروم المؤقت.**',
+      description: '**تم تنفيذ محاولة سحب بوت أغاني إلى الروم المؤقت.**',
       actorId: interaction.user.id,
       ownerId,
       roomId: roomChannel.id,
       roomName: roomChannel.name,
       roomRecord,
       extra: `**البوت:** **${musicBot.user.username}**
-**روم المصدر:** <#${result.sourceChannel.id}>
+**روم المصدر:** <#${sourceChannel.id}>
 **مزامنة الاسم:** ${nicknameSyncOk ? '**نجحت**' : '**فشلت**'}`
     });
     return true;
@@ -5159,7 +5135,7 @@ async function handlePendingTopSeparatorMessage(message) {
     removeTopSeparatorAsset(config, message.guild.id);
     session.pendingTopSeparatorUpload = null;
     await message.reply({
-      content: '✅ تم حذف صورة الخط الفاصل الحالية. الآن اختر روم التوب لإرسال الرسالة بدون صورة فاصلة.',
+      content: '✅ تم حذف الصورة التزيينية الحالية. اختر روم التوب لتحديث لوحة Canvas بدونها.',
       components: [new ActionRowBuilder().addComponents(
         new ChannelSelectMenuBuilder()
           .setCustomId(`temp_settings_top_select:${message.author.id}`)
@@ -5184,7 +5160,7 @@ async function handlePendingTopSeparatorMessage(message) {
   } catch (error) {
     const failureText = error?.message === 'invalid-image'
       ? '❌ الملف المرسل ليس صورة صالحة أو غير مدعوم من معالج الصور.'
-      : '❌ تعذر حفظ صورة الخط الفاصل. حاول مجددًا بصورة أو رابط آخر.';
+      : '❌ تعذر حفظ الصورة التزيينية. حاول مجددًا بصورة أو رابط آخر.';
     await message.reply({ content: failureText }).catch(replyError => console.error('[temp] Failed to reply with top separator save error:', replyError));
     return;
   }
@@ -5200,7 +5176,7 @@ async function handlePendingTopSeparatorMessage(message) {
 
   await message.delete().catch(() => {});
   await message.channel.send({
-    content: `<@${message.author.id}> ✅ تم حفظ صورة الخط الفاصل بنجاح. الآن اختر روم التوب الذي تريد إرسال الرسالة داخله.`,
+    content: `<@${message.author.id}> ✅ تم حفظ الصورة التزيينية. اختر روم التوب الذي تريد تحديث لوحة Canvas داخله.`,
     components: [new ActionRowBuilder().addComponents(
       new ChannelSelectMenuBuilder()
         .setCustomId(`temp_settings_top_select:${message.author.id}`)
@@ -5294,6 +5270,5 @@ module.exports = {
   aliases,
   execute,
   registerInteractionHandler,
-  handleVoiceStateUpdate,
-  ensureMusicBotInVoiceRoom
+  handleVoiceStateUpdate
 };

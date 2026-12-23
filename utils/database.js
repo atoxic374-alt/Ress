@@ -256,9 +256,9 @@ class DatabaseManager {
                 }
             }
             
-            // Sync to JSON for redundancy
+            // Sync to JSON asynchronously so event loop is never blocked
             const responsibilitiesPath = path.join(getDataDir(), 'responsibilities.json');
-            fs.writeFileSync(responsibilitiesPath, JSON.stringify(data, null, 2));
+            await fs.promises.writeFile(responsibilitiesPath, JSON.stringify(data, null, 2), 'utf8');
             
             // CRITICAL: Update global object used by all commands
             global.responsibilities = data;
@@ -855,6 +855,8 @@ class DatabaseManager {
             'CREATE INDEX IF NOT EXISTS idx_daily_activity_user_date ON daily_activity(user_id, date)',
             'CREATE INDEX IF NOT EXISTS idx_guild_daily_activity_user_date ON guild_daily_activity(guild_id, user_id, date)',
             'CREATE INDEX IF NOT EXISTS idx_voice_sessions_guild_user_date ON voice_sessions(guild_id, user_id, date)',
+            // يخدم استعلام "آخر جلسة صوتية لكل عضو" في أمر rooms (ORDER BY end_time DESC, id DESC LIMIT 1) بدون ترتيب مؤقت.
+            'CREATE INDEX IF NOT EXISTS idx_voice_sessions_user_end ON voice_sessions(user_id, end_time, id)',
             'CREATE INDEX IF NOT EXISTS idx_channel_users_channel_id ON channel_users(channel_id)',
             'CREATE INDEX IF NOT EXISTS idx_user_totals_last_activity ON user_totals(last_activity)',
             'CREATE INDEX IF NOT EXISTS idx_message_channels_user_id ON message_channels(user_id)',
@@ -954,9 +956,9 @@ class DatabaseManager {
         return next;
     }
 
-    // جلب سجل واحد
+    // جلب سجل واحد (قراءة مباشرة دون الاصطفاف خلف طابور الكتابة)
     get(sql, params = []) {
-        const task = () => this.withBusyRetry(() => new Promise((resolve, reject) => {
+        return this.withBusyRetry(() => new Promise((resolve, reject) => {
             this.db.get(sql, params, (err, row) => {
                 if (err) {
                     console.error('خطأ في جلب السجل:', err);
@@ -966,12 +968,11 @@ class DatabaseManager {
                 }
             });
         }), 'get');
-        return this.writeQueue.catch(() => null).then(task);
     }
 
-    // جلب عدة سجلات
+    // جلب عدة سجلات (قراءة مباشرة دون الاصطفاف خلف طابور الكتابة)
     all(sql, params = []) {
-        const task = () => this.withBusyRetry(() => new Promise((resolve, reject) => {
+        return this.withBusyRetry(() => new Promise((resolve, reject) => {
             this.db.all(sql, params, (err, rows) => {
                 if (err) {
                     console.error('خطأ في جلب السجلات:', err);
@@ -981,7 +982,6 @@ class DatabaseManager {
                 }
             });
         }), 'all');
-        return this.writeQueue.catch(() => null).then(task);
     }
 
     // حفظ جلسة صوتية
@@ -1224,10 +1224,8 @@ class DatabaseManager {
                 };
             }
 
-            // حساب أيام النشاط الفعلية
-            const activeDays = await this.getActiveDaysCount(userId, 30);
-            const weeklyActiveDays = await this.getWeeklyActiveDays(userId);
-
+            // ملاحظة: كانت هنا استعلامات لأيام النشاط (activeDays/weeklyActiveDays) لكن نتيجتها
+            // لا تُرجَع ولا تُستخدم، فأُزيلت لتخفيف الحمل. الدالتان نفسهما ما زالتا متاحتين.
             return {
                 totalVoiceTime: user.total_voice_time || 0,
                 totalSessions: user.total_sessions || 0,
@@ -2037,7 +2035,7 @@ async function initializeDatabase() {
 function getDatabase() {
     if (!dbManager.isInitialized) {
         if (dbManager.initializationPromise) {
-            throw new Error('Database initialization is still running; use JSON/in-memory fallback for now.');
+            return dbManager;
         }
 
         console.log('⚠️ قاعدة البيانات غير مهيأة، تشغيل قاعدة مؤقتة طارئة حتى لا يتوقف البوت...');

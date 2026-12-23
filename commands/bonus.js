@@ -2957,8 +2957,7 @@ function registerInteractionHandler(client) {
   client.once('ready', () => {
     restoreVoiceSessions(client).catch(error => console.error('[bonus] voice restore failed:', error));
     for (const guild of client.guilds.cache.values()) {
-      // لا نلمس لوحات البونس عند الإقلاع؛ أول تحديث يتم في دورة المؤقت بعد 30 ثانية.
-      // هذا يمنع التعديل الفوري أو إنشاء رسالة جديدة بسبب سباق بدء التشغيل.
+      scheduleRefresh(guild, true);
       publishAuditLogs(guild, true).catch(error => console.error('[bonus] audit cursor init failed:', error));
     }
     if (!boardRefreshInterval) {

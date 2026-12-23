@@ -83,10 +83,7 @@ module.exports = {
                         return i.update({ content: '❌ **تعذر العثور على العضو في السيرفر حالياً.**', embeds: [], components: [] });
                     }
 
-                    let allResps = getCurrentResponsibilities();
-                    if (Object.keys(allResps).length === 0) {
-                        allResps = await dbManager.getResponsibilities();
-                    }
+                    const allResps = await dbManager.getResponsibilities();
                     if (!allResps || Object.keys(allResps).length === 0) {
                         return i.update({ content: '⚠️ **لا توجد أي مسؤوليات معرفة في النظام حالياً.**', embeds: [], components: [] });
                     }

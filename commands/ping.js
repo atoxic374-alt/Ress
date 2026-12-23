@@ -1,11 +1,11 @@
 const colorManager = require('../utils/colorManager');
 
 function latencyLabel(value) {
-    if (value < 100) return 'ممتاز';
-    if (value < 200) return 'جيد جدًا';
-    if (value < 350) return 'جيد';
-    if (value < 600) return 'متوسط';
-    return 'مرتفع';
+    if (value < 100) return 'Perfect';
+    if (value < 200) return '80%';
+    if (value < 350) return '60%';
+    if (value < 600) return '40%';
+    return 'nice';
 }
 
 function latencyIcon(value) {
@@ -21,11 +21,11 @@ function formatUptime(milliseconds) {
     const minutes = Math.floor((totalSeconds % 3600) / 60);
     const seconds = totalSeconds % 60;
     const parts = [];
-    if (days) parts.push(`${days}ي`);
-    if (hours) parts.push(`${hours}س`);
-    if (minutes) parts.push(`${minutes}د`);
-    if (!parts.length || seconds) parts.push(`${seconds}ث`);
-    return parts.join(' و ');
+    if (days) parts.push(`${days}d`);
+    if (hours) parts.push(`${hours}h`);
+    if (minutes) parts.push(`${minutes}m`);
+    if (!parts.length || seconds) parts.push(`${seconds}s`);
+    return parts.join(' , ');
 }
 
 function formatPing(value) {
@@ -43,10 +43,10 @@ module.exports = {
         const guildIcon = guild.iconURL({ dynamic: true, size: 256 }) || undefined;
         const initialEmbed = colorManager.createEmbed()
             .setAuthor({ name: guild.name, iconURL: guildIcon })
-            .setTitle('🏓 فحص اتصال البوت')
+            .setTitle('Check the Ping')
             .setDescription('جاري قياس زمن الاستجابة...')
             .setThumbnail(guildIcon)
-            .setFooter({ text: `طلب بواسطة ${message.author.tag}` })
+            .setFooter({ text: `By : ${message.author.tag}` })
             .setTimestamp();
 
         const reply = await message.reply({ embeds: [initialEmbed], allowedMentions: { repliedUser: false } });
@@ -57,42 +57,42 @@ module.exports = {
 
         const embed = colorManager.createEmbed()
             .setAuthor({ name: guild.name, iconURL: guildIcon })
-            .setTitle('🏓 حالة اتصال البوت')
+            .setTitle('Ping Status')
             .setDescription('**الاتصال يعمل بشكل طبيعي**')
             .setThumbnail(guildIcon)
             .addFields(
                 {
-                    name: '⚡ بنق البوت',
+                    name: 'Ping bot',
                     value: `${latencyIcon(responseLatency)} **${formatPing(responseLatency)}**\n${latencyLabel(responseLatency)}`,
                     inline: true
                 },
                 {
-                    name: '🌐 بنق Discord API',
+                    name: 'Ping Discord API',
                     value: `${latencyIcon(websocketValue)} **${formatPing(websocketValue)}**\n${latencyLabel(websocketValue)}`,
                     inline: true
                 },
                 {
-                    name: '⏱️ وقت التشغيل',
+                    name: 'Uptime',
                     value: `**${uptime}**`,
                     inline: true
                 },
                 {
-                    name: '📡 حالة الاتصال',
-                    value: '🟢 متصل ومستقر',
+                    name: ' Status',
+                    value: 'online',
                     inline: true
                 },
                 {
-                    name: '🏠 السيرفر',
+                    name: 'Server',
                     value: `**${guild.name}**\n\`${guild.id}\``,
                     inline: true
                 },
                 {
-                    name: '🤖 البوت',
+                    name: 'Bot',
                     value: client.user ? `**${client.user.tag}**\n\`${client.user.id}\`` : 'غير متوفر',
                     inline: true
                 }
             )
-            .setFooter({ text: `تم القياس في ${new Date().toLocaleTimeString('ar-SA', { timeZone: 'Asia/Riyadh' })}` })
+            .setFooter({ text: `Status in : ${new Date().toLocaleTimeString('en-US', { timeZone: 'Asia/Riyadh' })}` })
             .setTimestamp();
 
         await reply.edit({ embeds: [embed] });

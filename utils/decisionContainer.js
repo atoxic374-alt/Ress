@@ -33,7 +33,11 @@ function createDecisionContainer({
     footer = 'R Sys'
 }) {
     const heading = title || (approved ? '✅ Accepted' : '❌ Rejected');
-    const accentColor = colorManager.getColor() || '#5865F2';
+    const colorText = String(colorManager.getColor?.() || '#5865F2')
+        .replace(/^#/, '')
+        .replace(/^0x/i, '');
+    const parsedAccentColor = Number.parseInt(colorText, 16);
+    const accentColor = Number.isFinite(parsedAccentColor) ? parsedAccentColor : 0x5865f2;
     const lines = [
         `**Status :** ${approved ? 'موافق' : 'مرفوض'}`,
         '',

@@ -6,7 +6,7 @@ const path = require('path');
 const colorManager = require('../utils/colorManager.js');
 const { isUserBlocked } = require('./block.js');
 
-const name = 'pr';
+const name = 'prr';
 const aliases = ['prayer', 'صلاة'];
 
 // مسار ملف إعدادات التذكير

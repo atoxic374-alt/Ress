@@ -11,15 +11,94 @@ const {
     TextDisplayBuilder,
     ThumbnailBuilder
 } = require('discord.js');
+const fs = require('fs');
 const colorManager = require('./colorManager');
 const { getGuildBannerHexFast } = require('./guildBannerColor');
 const { colorToNumber } = require('./structuredContainer');
+const { getDataFilePath } = require('./storagePaths');
 
 const ACTIVITY_QUERY_BATCH_SIZE = 300;
 const DM_INTERVAL_MS = 2000;
 const PROGRESS_EVERY = 5;
+const REMINDER_COOLDOWN_MS = 5 * 60 * 60 * 1000;
+const REMINDER_COOLDOWN_PATH = getDataFilePath('roomsReminderCooldowns.json');
 const activeNotificationGuilds = new Set();
 const lastVoiceChannelByGuild = new Map();
+let reminderCooldownStore = null;
+
+function loadReminderCooldownStore() {
+    if (reminderCooldownStore) return reminderCooldownStore;
+    try {
+        const parsed = JSON.parse(fs.readFileSync(REMINDER_COOLDOWN_PATH, 'utf8'));
+        reminderCooldownStore = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed
+            : { guilds: {} };
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        reminderCooldownStore = { guilds: {} };
+    }
+    if (!reminderCooldownStore.guilds || typeof reminderCooldownStore.guilds !== 'object' || Array.isArray(reminderCooldownStore.guilds)) {
+        reminderCooldownStore.guilds = {};
+    }
+    return reminderCooldownStore;
+}
+
+function saveReminderCooldownStore() {
+    const temporaryPath = `${REMINDER_COOLDOWN_PATH}.${process.pid}.tmp`;
+    fs.writeFileSync(temporaryPath, `${JSON.stringify(reminderCooldownStore, null, 2)}\n`, 'utf8');
+    fs.renameSync(temporaryPath, REMINDER_COOLDOWN_PATH);
+}
+
+function getReminderCooldown(guildId, now = Date.now()) {
+    const store = loadReminderCooldownStore();
+    const lastReminderAt = Number(store.guilds[String(guildId)] || 0);
+    const remainingMs = Math.max(0, lastReminderAt + REMINDER_COOLDOWN_MS - now);
+    return { active: remainingMs > 0, remainingMs, lastReminderAt };
+}
+
+function reserveReminderCooldown(guildId, now = Date.now()) {
+    const store = loadReminderCooldownStore();
+    const key = String(guildId);
+    const status = getReminderCooldown(key, now);
+    if (status.active) return { ...status, reserved: false };
+
+    store.guilds[key] = now;
+    // Keep the shared store bounded while retaining all active cooldowns.
+    for (const [storedGuildId, timestamp] of Object.entries(store.guilds)) {
+        if (!Number.isFinite(Number(timestamp)) || now - Number(timestamp) > 7 * 24 * 60 * 60 * 1000) {
+            delete store.guilds[storedGuildId];
+        }
+    }
+    try {
+        saveReminderCooldownStore();
+    } catch (error) {
+        delete store.guilds[key];
+        throw error;
+    }
+    return { active: false, remainingMs: 0, lastReminderAt: now, reserved: true };
+}
+
+function formatCooldownRemaining(remainingMs) {
+    const totalMinutes = Math.max(1, Math.ceil(Math.max(0, remainingMs) / 60000));
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return [hours ? `${hours}h` : null, minutes ? `${minutes}m` : null].filter(Boolean).join(' ') || '1m';
+}
+
+function createReminderCooldownEmbed(guild, remainingMs) {
+    const embed = colorManager.createEmbed()
+        .setTitle('⏳ Reminder Cooldown')
+        .setDescription('التذكير غير متاح الآن. انتظر حتى ينتهي الوقت الموضح أدناه ثم جرّب مرة أخرى.')
+        .addFields(
+            { name: 'الحالة :', value: 'قيد الانتظار', inline: true },
+            { name: 'الوقت المتبقي :', value: `**${formatCooldownRemaining(remainingMs)}**`, inline: true }
+        )
+        .setFooter({ text: `${guild?.name || 'السيرفر'} • Rooms` });
+
+    const guildIcon = guild?.iconURL?.({ extension: 'png', size: 128 });
+    if (guildIcon) embed.setThumbnail(guildIcon);
+    return embed;
+}
 
 function placeholders(count) {
     return Array.from({ length: count }, () => '(?)').join(', ');
@@ -227,14 +306,51 @@ async function loadActivitiesForMembers(memberEntries, dbManager = null) {
 
 async function sendNotifications({ interaction, guild, roleName, members, voiceChannels }) {
     const guildId = String(guild.id);
+    const cooldown = getReminderCooldown(guildId);
+    if (cooldown.active) {
+        await interaction.followUp({
+            embeds: [createReminderCooldownEmbed(guild, cooldown.remainingMs)],
+            ephemeral: true
+        }).catch(() => {});
+        return { cooldown: true, remainingMs: cooldown.remainingMs };
+    }
+
     if (activeNotificationGuilds.has(guildId)) {
         await interaction.followUp({ content: '⏳ توجد عملية تنبيه أخرى جارية في هذا السيرفر؛ لم أبدأ عملية ثانية.', ephemeral: true }).catch(() => {});
         return { busy: true };
     }
-    activeNotificationGuilds.add(guildId);
 
     const eligibleMembers = members.filter(member => !member.voice?.channelId);
     const skippedCount = members.length - eligibleMembers.length;
+    if (eligibleMembers.length === 0) {
+        await interaction.followUp({
+            content: 'لا يوجد أعضاء مؤهلون للتذكير حاليًا؛ لم يتم تفعيل الكولداون.',
+            ephemeral: true
+        }).catch(() => {});
+        return { noEligibleMembers: true, skippedCount };
+    }
+
+    let reservation;
+    try {
+        reservation = reserveReminderCooldown(guildId);
+    } catch (error) {
+        console.error('rooms: تعذر حفظ كولداون زر التذكير:', error?.message || error);
+        await interaction.followUp({
+            content: '❌ تعذر حفظ كولداون زر التذكير؛ لم أرسل التذكيرات. حاول لاحقًا.',
+            ephemeral: true
+        }).catch(() => {});
+        return { error, cooldownStoreFailed: true };
+    }
+    if (!reservation.reserved) {
+        await interaction.followUp({
+            embeds: [createReminderCooldownEmbed(guild, reservation.remainingMs)],
+            ephemeral: true
+        }).catch(() => {});
+        return { cooldown: true, remainingMs: reservation.remainingMs };
+    }
+
+    activeNotificationGuilds.add(guildId);
+
     const voiceChannel = chooseVoiceChannel(guild, voiceChannels);
     const components = createReminderComponents(guild, roleName, voiceChannel);
     let successCount = 0;
@@ -362,5 +478,8 @@ async function sendNotifications({ interaction, guild, roleName, members, voiceC
 module.exports = {
     loadActivitiesForMembers,
     sendNotifications,
-    getJoinableVoiceChannels
+    getJoinableVoiceChannels,
+    getReminderCooldown,
+    formatCooldownRemaining,
+    createReminderCooldownEmbed
 };

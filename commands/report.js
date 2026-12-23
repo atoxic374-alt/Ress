@@ -1,4 +1,3 @@
-const { getBotConfigPath, writeBotConfigFile } = require('../utils/storagePaths');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, ChannelType, ModalBuilder, TextInputBuilder, TextInputStyle, ChannelSelectMenuBuilder, RoleSelectMenuBuilder } = require('discord.js');
 const colorManager = require('../utils/colorManager.js');
 const fs = require('fs');
@@ -68,7 +67,7 @@ function saveReportsConfig(guildId, guildConfig) {
 function createMainEmbed(client, guildId) {
     const config = loadReportsConfig(guildId);
     const status = config.enabled ? '**🟢 مفعل**' : '**🔴 معطل**';
-    const pointsStatus = 'تُحتسب حصرياً عند الضغط على Take';
+    const pointsStatus = config.pointsOnReport ? 'بعد موافقة التقرير' : 'عند استلام المهمة';
     let channelStatus = 'لم يحدد';
     if (config.reportChannel) { 
         channelStatus = config.reportChannel === '0' ? 'خاص الأونرات' : `<#${config.reportChannel}>`; 
@@ -690,7 +689,23 @@ async function handleInteraction(interaction, context) {
 
                     // If no approval required
                     if (!isApprovalRequired) {
-                        // Points are awarded exclusively by the responsibility shortcut Take button.
+                        // Award points if pointsOnReport is true
+                        if (config.pointsOnReport) {
+                            const { claimerId, responsibilityName, timestamp } = reportData;
+                            if (!points[responsibilityName]) points[responsibilityName] = {};
+                            if (!points[responsibilityName][claimerId]) points[responsibilityName][claimerId] = {};
+                            if (typeof points[responsibilityName][claimerId] === 'number') {
+                                const oldPoints = points[responsibilityName][claimerId];
+                                points[responsibilityName][claimerId] = {
+                                    [Date.now() - (35 * 24 * 60 * 60 * 1000)]: oldPoints
+                                };
+                            }
+                            if (!points[responsibilityName][claimerId][timestamp]) {
+                                points[responsibilityName][claimerId][timestamp] = 0;
+                            }
+                            points[responsibilityName][claimerId][timestamp] += 1;
+                            scheduleSave();
+                        }
 
                         // Always remove from pending reports when no approval is required
                         client.pendingReports.delete(reportId);
@@ -900,9 +915,10 @@ async function handleInteraction(interaction, context) {
                     break;
 
                 case 'report_toggle_points':
-                    config.pointsOnReport = false;
+                    config.pointsOnReport = !config.pointsOnReport;
                     shouldShowMain = true;
-                    responseContent = '✅ نقاط المسؤوليات تُحتسب حصرياً عند الضغط على زر Take.';
+                    shouldSave = true;
+                    responseContent = `✅ تم تغيير نظام النقاط إلى: ${config.pointsOnReport ? 'بعد موافقة التقرير' : 'عند استلام المهمة'}.`;
                     break;
 
                 case 'report_template_delete_all':
@@ -1252,9 +1268,8 @@ async function handleInteraction(interaction, context) {
                                 .setStyle(ButtonStyle.Success),
                             new ButtonBuilder()
                                 .setCustomId('report_toggle_points')
-                                .setLabel('النقاط من Take فقط')
-                                .setStyle(ButtonStyle.Secondary)
-                                .setDisabled(true)
+                                .setLabel('تغيير نظام النقاط')
+                                .setStyle(ButtonStyle.Success)
                         ),
                         new ActionRowBuilder().addComponents(
                             new ButtonBuilder()
@@ -1393,7 +1408,23 @@ async function handleInteraction(interaction, context) {
 
                 await interaction.editReply({ embeds: [originalEmbed], components: [] });
 
-                // Points are awarded exclusively by the responsibility shortcut Take button.
+                // Award points if approved and pointsOnReport is true
+                if (isApprove && config.pointsOnReport) {
+                    const { claimerId, responsibilityName, timestamp } = reportData;
+                    if (!points[responsibilityName]) points[responsibilityName] = {};
+                    if (!points[responsibilityName][claimerId]) points[responsibilityName][claimerId] = {};
+                    if (typeof points[responsibilityName][claimerId] === 'number') {
+                        const oldPoints = points[responsibilityName][claimerId];
+                        points[responsibilityName][claimerId] = {
+                            [Date.now() - (35 * 24 * 60 * 60 * 1000)]: oldPoints
+                        };
+                    }
+                    if (!points[responsibilityName][claimerId][timestamp]) {
+                        points[responsibilityName][claimerId][timestamp] = 0;
+                    }
+                    points[responsibilityName][claimerId][timestamp] += 1;
+                    scheduleSave();
+                }
 
                 // Send notification to the user
                 try {
@@ -1404,6 +1435,12 @@ async function handleInteraction(interaction, context) {
                         .setColor(isApprove ? '#00ff00' : '#ff0000')
                         .setFooter({ text: `${isApprove ? 'تمت الموافقة' : 'تم الرفض'} بواسطة ${interaction.user.tag}` })
                         .setTimestamp();
+
+                    if (isApprove && config.pointsOnReport) {
+                        notificationEmbed.addFields([
+                            { name: ' النقاط', value: '✅️', inline: false }
+                        ]);
+                    }
 
                     await user.send({ embeds: [notificationEmbed] });
                 } catch (err) {
@@ -1824,7 +1861,7 @@ function registerInteractionHandler(client) {
         try {
             // إعادة تحميل البيانات من الملفات
             const responsibilitiesPath = path.join(__dirname, '..', 'data', 'responsibilities.json');
-            const botConfigPath = getBotConfigPath();
+            const botConfigPath = path.join(__dirname, '..', 'data', 'botConfig.json');
 
             let responsibilities = {};
             let points = ticketState.loadPoints();
@@ -1852,7 +1889,7 @@ function registerInteractionHandler(client) {
                         pendingReportsObj[key] = value;
                     }
                     botConfig.pendingReports = pendingReportsObj;
-                    writeBotConfigFile(botConfigPath, botConfig);
+                    fs.writeFileSync(botConfigPath, JSON.stringify(botConfig, null, 2));
                 } catch (error) {
                     console.error('❌ خطأ في حفظ البيانات:', error);
                 }

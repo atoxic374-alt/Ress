@@ -4,7 +4,7 @@ const colorManager = require('../utils/colorManager.js');
 const fs = require('fs');
 const path = require('path');
 
-const name = 'block';
+const name = 'bck';
 
 // مسار ملف البلوك
 const blockFilePath = path.join(__dirname, '..', 'data', 'blocked_users.json');

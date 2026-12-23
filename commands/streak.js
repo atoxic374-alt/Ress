@@ -22,6 +22,18 @@ const FOLLOWER_NOTIFY_MAX_PER_POST = 60;
 const FOLLOWER_NOTIFY_BATCH_SIZE = 8;
 const FOLLOWER_NOTIFY_BATCH_DELAY_MS = 1200;
 const IGNORABLE_DISCORD_ERROR_CODES = new Set([10003, 10008, 50001, 50013]);
+const STREAK_TIMEZONE = 'Asia/Riyadh';
+
+// Calendar dates must not depend on the server's local timezone.
+function getStreakDate(value = moment()) {
+    return moment.tz(value, STREAK_TIMEZONE).format('YYYY-MM-DD');
+}
+
+function getCalendarDayDifference(fromDate, toDate = moment()) {
+    const from = moment.tz(fromDate, 'YYYY-MM-DD', STREAK_TIMEZONE).startOf('day');
+    const to = moment.tz(toDate, 'YYYY-MM-DD', STREAK_TIMEZONE).startOf('day');
+    return to.diff(from, 'days');
+}
 
 function getDiscordErrorCode(error) {
     if (!error) return null;
@@ -414,8 +426,8 @@ async function hasPermissionFromMember(userId, guildId, member, botOwners) {
 }
 
 function getTimeUntilMidnight() {
-    const now = moment().tz('Asia/Riyadh');
-    const midnight = moment().tz('Asia/Riyadh').endOf('day');
+    const now = moment().tz(STREAK_TIMEZONE);
+    const midnight = moment().tz(STREAK_TIMEZONE).endOf('day');
     const duration = moment.duration(midnight.diff(now));
     
     const hours = Math.floor(duration.asHours());
@@ -508,7 +520,7 @@ async function getUserStreak(guildId, userId) {
 
 async function updateUserStreak(guildId, userId, currentStreak, totalPosts) {
     const existing = await getUserStreak(guildId, userId);
-    const today = moment().tz('Asia/Riyadh').format('YYYY-MM-DD');
+    const today = getStreakDate();
     
     if (existing) {
         const longestStreak = Math.max(existing.longest_streak, currentStreak);
@@ -528,9 +540,50 @@ async function updateUserStreak(guildId, userId, currentStreak, totalPosts) {
 }
 
 async function recordStreakHistory(guildId, userId, messageId, streakCount, imageLocalPath = null) {
-    const today = moment().tz('Asia/Riyadh').format('YYYY-MM-DD');
+    const today = getStreakDate();
     await runQuery(`INSERT INTO streak_history (guild_id, user_id, message_id, post_date, streak_count, image_local_path)
         VALUES (?, ?, ?, ?, ?, ?)`, [guildId, userId, messageId, today, streakCount, imageLocalPath]);
+}
+
+async function recalculateUserStreakFromHistory(guildId, userId) {
+    const history = await allQuery(
+        'SELECT post_date FROM streak_history WHERE guild_id = ? AND user_id = ? ORDER BY post_date ASC, created_at ASC',
+        [guildId, userId]
+    );
+    const dates = [...new Set(history.map(row => row.post_date).filter(Boolean))];
+    let currentStreak = 0;
+    let longestStreak = 0;
+    let runningStreak = 0;
+    let previousDate = null;
+
+    for (const postDate of dates) {
+        runningStreak = previousDate && getCalendarDayDifference(previousDate, postDate) === 1
+            ? runningStreak + 1
+            : 1;
+        longestStreak = Math.max(longestStreak, runningStreak);
+        currentStreak = runningStreak;
+        previousDate = postDate;
+    }
+
+    const lastPostDate = dates.at(-1) || null;
+    await runQuery(`UPDATE streak_users SET
+        current_streak = ?,
+        longest_streak = ?,
+        last_post_date = ?,
+        total_posts = ?
+        WHERE guild_id = ? AND user_id = ?`,
+        [currentStreak, longestStreak, lastPostDate, history.length, guildId, userId]);
+}
+
+async function removeStreakHistoryForMessage(guildId, messageId) {
+    const historyRow = await getQuery(
+        'SELECT guild_id, user_id FROM streak_history WHERE guild_id = ? AND message_id = ? LIMIT 1',
+        [guildId, messageId]
+    );
+    if (!historyRow) return;
+
+    await runQuery('DELETE FROM streak_history WHERE guild_id = ? AND message_id = ?', [guildId, messageId]);
+    await recalculateUserStreakFromHistory(historyRow.guild_id, historyRow.user_id);
 }
 
 function getAttachmentExtension(attachment) {
@@ -594,7 +647,7 @@ async function sendStreakWarnings(client) {
     try {
         const allUsers = await allQuery('SELECT * FROM streak_users WHERE is_active = 1 AND current_streak > 0');
         const now = moment().tz('Asia/Riyadh');
-        const today = now.format('YYYY-MM-DD');
+        const today = getStreakDate(now);
 
         console.log(`⚠️ فحص ${allUsers.length} مستخدم لإرسال تحذيرات - التاريخ: ${today} - الوقت: ${now.format('HH:mm:ss')}`);
 
@@ -612,7 +665,7 @@ async function sendStreakWarnings(client) {
                     try {
                         const warningEmbed = withEmbedAvatar(colorManager.createEmbed()
                                 .setTitle('Streak Warn')
-                                .setDescription(`سوف تخسر سلسلة الـ Streak الخاصة بك **${userStreak.current_streak}** <:emoji_64:1442587807150243932> يوم عند منتصف الليل!\n\n**أرسل صورة في ${channelMention} خلال الساعة القادمة للحفاظ على الـ Streak!**`)
+                                .setDescription(`سوف تخسر سلسلة الـ Streak الخاصة بك **${userStreak.current_streak}** <:emoji_64:1442587807150243932> يوم عند منتصف الليل!\n\n**أرسل صورة في ${channelMention} قبل منتصف الليل للحفاظ على الـ Streak!**`)
                                 .addFields([
                                     { name: ' الوقت المتبقي', value: getTimeUntilMidnight(), inline: true },
                                     { name: 'Your Streak', value: `${userStreak.current_streak} <:emoji_61:1442587727387427009>`, inline: true }
@@ -639,8 +692,7 @@ async function checkStreakExpiration(client) {
     try {
         const allUsers = await allQuery('SELECT * FROM streak_users WHERE is_active = 1 AND current_streak > 0');
         const now = moment().tz('Asia/Riyadh');
-        const today = now.format('YYYY-MM-DD');
-        const yesterday = now.clone().subtract(1, 'days').format('YYYY-MM-DD');
+        const today = getStreakDate(now);
 
         console.log(`🔍 فحص ${allUsers.length} مستخدم نشط - التاريخ: ${today} - الوقت: ${now.format('HH:mm:ss')}`);
 
@@ -650,13 +702,13 @@ async function checkStreakExpiration(client) {
                 continue;
             }
 
-            const daysSincePost = moment(today).diff(moment(userStreak.last_post_date), 'days');
+            const daysSincePost = getCalendarDayDifference(userStreak.last_post_date, today);
             
             console.log(`📊 المستخدم ${userStreak.user_id}: آخر منشور=${userStreak.last_post_date}, أيام مضت=${daysSincePost}, streak=${userStreak.current_streak}`);
 
-            // إذا مر يوم أو أكثر بدون نشر - إنهاء الـ Streak
-            // المستخدم يجب أن ينشر يومياً قبل منتصف الليل
-            if (daysSincePost >= 1) {
+            // منتصف الليل يبدأ يوم المهلة التالي، ولا ينهي السلسلة مباشرة.
+            // تنتهي فقط بعد تفويت يوم كامل (آخر نشر 10/1 => الانتهاء 12/1).
+            if (daysSincePost >= 2) {
                 console.log(`💔 إنهاء Streak للمستخدم ${userStreak.user_id} - ${userStreak.current_streak} يوم - عدد الأيام المنقضية: ${daysSincePost}`);
                 
                 await runQuery('UPDATE streak_users SET current_streak = 0 WHERE guild_id = ? AND user_id = ?', 
@@ -792,7 +844,7 @@ async function handleLockedRoomMessage(message, client, botOwners) {
     if (hasAllowedMedia) {
         console.log(`✅ تم اكتشاف ميديا في رسالة ${message.author.username}`);
         
-        const today = moment().tz('Asia/Riyadh').format('YYYY-MM-DD');
+        const today = getStreakDate();
         const userStreak = await getUserStreak(guildId, message.author.id);
 
         // إضافة التفاعلات أولاً (حتى لو نشر اليوم)
@@ -833,7 +885,7 @@ async function handleLockedRoomMessage(message, client, botOwners) {
 
         if (userStreak) {
             const lastPostDate = userStreak.last_post_date;
-            const daysSinceLastPost = moment(today).diff(moment(lastPostDate), 'days');
+            const daysSinceLastPost = getCalendarDayDifference(lastPostDate, today);
             
             if (daysSinceLastPost === 1) {
                 newStreakCount = userStreak.current_streak + 1;
@@ -1296,6 +1348,7 @@ async function handleDeleteReasonModal(interaction, client, botOwners) {
     // حذف الصورة المرتبطة بهذا الخط الفاصل فقط
     for (const msgId of userMessageIds) {
         try {
+            await removeStreakHistoryForMessage(guildId, msgId);
             const msg = await activeChannel.messages.fetch(msgId).catch(() => null);
             if (msg) {
                 await safeDeleteMessage(msg, `رسالة المستخدم ${msgId}`);
@@ -1491,8 +1544,13 @@ async function handleApproveRestore(interaction, client, botOwners) {
     await runQuery('UPDATE streak_restore_requests SET status = ?, approver_id = ?, resolved_at = strftime("%s", "now") WHERE id = ?',
         ['approved', interaction.user.id, request.id]);
 
-    await runQuery('UPDATE streak_users SET current_streak = ?, is_active = 1 WHERE guild_id = ? AND user_id = ?',
-        [request.previous_streak, guildId, userId]);
+    await runQuery(`UPDATE streak_users SET
+        current_streak = ?,
+        longest_streak = MAX(longest_streak, ?),
+        last_post_date = ?,
+        is_active = 1
+        WHERE guild_id = ? AND user_id = ?`,
+        [request.previous_streak, request.previous_streak, getStreakDate(), guildId, userId]);
 
     const user = await client.users.fetch(userId).catch(() => null);
     if (user) {
@@ -2032,6 +2090,7 @@ module.exports = {
             if (channelId !== settings.lockedChannelId) return;
 
             console.log(`🗑️ تم حذف رسالة في روم اللوكيت - ID: ${messageId}`);
+            await removeStreakHistoryForMessage(guildId, messageId);
 
             // البحث عن الخط الفاصل المرتبط بهذه الرسالة
             const divider = await getQuery(

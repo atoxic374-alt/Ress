@@ -157,7 +157,9 @@ function removeCustomBanner(userId) {
 function isValidImageUrl(url) {
     try {
         const urlObj = new URL(url);
-        return urlObj.protocol === 'http:' || urlObj.protocol === 'https:';
+        return /\.(jpg|jpeg|png|gif|webp)$/i.test(urlObj.pathname) || 
+               urlObj.hostname.includes('discord') || 
+               urlObj.hostname.includes('imgur');
     } catch {
         return false;
     }
@@ -347,7 +349,7 @@ async function handleInteraction(interaction, client) {
             // التحقق من المرفقات
             if (msg.attachments.size > 0) {
                 const attachment = msg.attachments.first();
-                if (attachment?.url) {
+                if (attachment.contentType && attachment.contentType.startsWith('image/')) {
                     imageUrl = attachment.url;
                 }
             }
@@ -359,8 +361,7 @@ async function handleInteraction(interaction, client) {
             if (imageUrl) {
                 try {
                     // التحقق من صحة الصورة
-                    const response = await axios.get(imageUrl, { responseType: 'arraybuffer', timeout: 30000, maxContentLength: 15 * 1024 * 1024 });
-                    if (!response.data || !Buffer.from(response.data).length) throw new Error('الصورة فارغة');
+                    await axios.head(imageUrl);
                     
                     await setCustomAvatar(userId, imageUrl);
                     await msg.react('✅');
@@ -416,7 +417,7 @@ async function handleInteraction(interaction, client) {
             // التحقق من المرفقات
             if (msg.attachments.size > 0) {
                 const attachment = msg.attachments.first();
-                if (attachment?.url) {
+                if (attachment.contentType && attachment.contentType.startsWith('image/')) {
                     imageUrl = attachment.url;
                 }
             }
@@ -428,8 +429,7 @@ async function handleInteraction(interaction, client) {
             if (imageUrl) {
                 try {
                     // التحقق من صحة الصورة
-                    const response = await axios.get(imageUrl, { responseType: 'arraybuffer', timeout: 30000, maxContentLength: 15 * 1024 * 1024 });
-                    if (!response.data || !Buffer.from(response.data).length) throw new Error('الصورة فارغة');
+                    await axios.head(imageUrl);
                     
                     await setCustomBanner(userId, imageUrl);
                     await msg.react('✅');
