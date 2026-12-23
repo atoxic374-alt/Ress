@@ -34,6 +34,7 @@ const {
   deliverTicketPanel,
   describeTicketPanelDeliveryError
 } = require('../utils/ticketPanelDelivery');
+const { getOnlineResponsibleMentions } = require('../utils/ticketOnline');
 
 const name = 'ticket';
 const aliases = ['تكت', 'tclose', 'اغلاق', 'اقفال', 'myticket', 'نقاطي', 'tadd', 'اضافه', 'اضافة', 'إضافة', 'tremove', 'ازاله', 'ازالة', 'إزالة', 'tchange', 'تغيير', 'تحويل', 'ttop', 'نقاط', 'tname', 'اسم', 'تسميه', 'تسمية', 'remind', 'تنبيه', 'استدعاء', 'points', 'tm', 'treset', 'tmreset', 'tblock'];
@@ -2823,25 +2824,6 @@ function hasGeneralResponsibleRoleAccess(member, config, guild) {
   else if (Array.isArray(member?.roles?.ids)) memberRoleIds = member.roles.ids;
 
   return memberRoleIds.map(String).some((id) => allowedRoleIds.has(id));
-}
-
-function getOnlineResponsibleMentions(guild, roleIds = [], userIds = []) {
-  const candidateIds = new Set((userIds || []).map((id) => String(id || '').trim()).filter(Boolean));
-  const validRoleIds = new Set((roleIds || []).map((id) => String(id || '').trim()).filter(Boolean));
-  if (guild?.members?.cache) {
-    for (const member of guild.members.cache.values()) {
-      if (member?.roles?.cache && [...validRoleIds].some((roleId) => member.roles.cache.has(roleId))) {
-        candidateIds.add(String(member.id));
-      }
-    }
-  }
-  return [...candidateIds]
-    .filter((userId) => {
-      const member = guild?.members?.cache?.get(userId);
-      const presence = member?.presence || guild?.presences?.cache?.get(userId);
-      return Boolean(presence?.status && presence.status !== 'offline');
-    })
-    .map((userId) => `<@${userId}>`);
 }
 
 function canManageTicket(interaction, ticket, config) {

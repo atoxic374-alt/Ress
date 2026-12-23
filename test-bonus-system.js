@@ -81,8 +81,8 @@ async function main() {
   assert.match(settingsWithAudit.data.description, /Audit Channel :\*\* <#audit-123>/, 'settings embed shows the configured audit channel');
   assert.deepEqual(bonusCommand.buildHomeRows().map(row => row.components.map(component => component.data.label)), [
     ['Managers', 'Rules', 'Board Channel', 'Audit Channel', 'Board Color'],
-    ['Add Group', 'Manage Groups', 'Reset', 'Double Bonus', 'Publish / Update'],
-    ['Audit Log']
+    ['Add Group', 'Manage Groups', 'Reset', 'Double Bonus', 'Automatic Bonus'],
+    ['توب الإدارة', 'Audit Log']
   ]);
   assert.deepEqual(bonusCommand.buildPublicSettingsRows().slice(0, 2).map(row => row.components.map(component => component.data.label)), [
     ['Rules', 'Add Group', 'Manage Groups', 'Reset'],
@@ -99,11 +99,13 @@ async function main() {
   assert.deepEqual(bonusCommand.buildActionResult('Double Bonus Updated', 'Done').components, [], 'double results do not reopen settings');
   const structuredResponse = bonusCommand.structurePrivateResponse({
     content: 'تأكيد إزالة النقاط\nالإجمالي الحالي: 100\nبعد الإزالة: 50',
+    responseType: 'confirmation',
     components: []
   });
   assert.equal(structuredResponse.content, undefined, 'private action responses do not use raw content');
-  assert.equal(structuredResponse.embeds[0].data.title, 'Confirmation Required');
-  assert.equal(structuredResponse.embeds[0].data.fields.length, 2, 'private responses expose labeled fields');
+  assert.equal(structuredResponse.embeds[0].data.title, 'CONFIRMATION REQUIRED');
+  assert.deepEqual(structuredResponse.embeds[0].data.fields.map(({ name, value }) => [name, value]),
+    [['Details', 'الإجمالي الحالي: 100\nبعد الإزالة: 50']], 'private responses keep extra lines in a details field');
   assert.match(bonusCommand.boardCounter({ groups: 3, points: 725 }), /Total Groups\s*:\s*3\s+•\s+Total Points\s*:\s*725/);
   const fakeClient = new EventEmitter();
   fakeClient.guilds = { cache: new Map() };

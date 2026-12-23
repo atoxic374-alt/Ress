@@ -464,9 +464,46 @@ function invalidateControlCardCache(guildId) {
   }
 }
 
-async function syncMusicBotNicknameForRoom(guild, roomChannel, reason = 'Sync temp room music bot nickname') {
+const MUSIC_BOT_SIGNATURE = /music|song|player|luna|hydra|probot|vexera|chip|rythm|tunes|radio/i;
+
+function isMusicBotMember(member) {
+  if (!member?.user?.bot) return false;
+  const signature = [
+    member.user.username,
+    member.user.globalName,
+    member.displayName,
+    member.nickname,
+    member.user.tag
+  ].filter(Boolean).join(' ');
+  return MUSIC_BOT_SIGNATURE.test(signature);
+}
+
+function getMusicMovePermissionError(guild, sourceChannel, targetChannel) {
+  const botMember = guild?.members?.me || guild?.members?.cache?.get(guild?.client?.user?.id);
+  if (!botMember) return 'تعذر التحقق من عضو البوت داخل السيرفر.';
+  const required = [
+    PermissionsBitField.Flags.ViewChannel,
+    PermissionsBitField.Flags.Connect,
+    PermissionsBitField.Flags.MoveMembers
+  ];
+  const missingByChannel = [];
+  for (const channel of [sourceChannel, targetChannel]) {
+    const permissions = channel?.permissionsFor?.(botMember);
+    if (!permissions) {
+      missingByChannel.push(`${channel?.name || channel?.id || 'voice'}`);
+      continue;
+    }
+    const missing = permissions.missing(required);
+    if (missing.length) missingByChannel.push(`${channel.name || channel.id}: ${missing.join(', ')}`);
+  }
+  return missingByChannel.length ? `صلاحيات البوت ناقصة في روم الميوزك أو الروم الهدف: ${missingByChannel.join(' | ')}` : null;
+}
+
+async function syncMusicBotNicknameForRoom(guild, roomChannel, reason = 'Sync temp room music bot nickname', botMember = null) {
   if (!guild || !roomChannel?.isVoiceBased?.()) return { total: 0, renamed: 0, failed: 0 };
-  const bots = [...(roomChannel.members?.values?.() || [])].filter(member => member?.user?.bot);
+  const bots = botMember
+    ? [botMember].filter(member => member?.user?.bot && member.voice?.channelId === roomChannel.id)
+    : [...(roomChannel.members?.values?.() || [])].filter(member => member?.user?.bot);
   if (!bots.length) return { total: 0, renamed: 0, failed: 0 };
 
   let renamed = 0;
@@ -480,6 +517,48 @@ async function syncMusicBotNicknameForRoom(guild, roomChannel, reason = 'Sync te
     else failed += 1;
   }
   return { total: bots.length, renamed, failed };
+}
+
+/**
+ * Moves the single unambiguous music bot from the configured source room into a
+ * target voice room. Calls for the same target are serialized and safe to
+ * repeat: an already-present music bot is reported without another move.
+ */
+async function ensureMusicBotInVoiceRoom(guild, targetChannel, options = {}) {
+  const sourceChannelId = Object.prototype.hasOwnProperty.call(options, 'musicChannelId')
+    ? options.musicChannelId
+    : (guild?.id ? getGuildConfig(guild.id).musicChannelId : null);
+  const lockKey = `music:${guild?.id || 'unknown'}:${targetChannel?.id || 'unknown'}`;
+  return runSerialized(lockKey, async () => {
+    if (!guild || !targetChannel?.isVoiceBased?.()) return { ok: false, code: 'INVALID_TARGET' };
+    if (!sourceChannelId) return { ok: false, code: 'MUSIC_CHANNEL_NOT_CONFIGURED' };
+
+    const sourceChannel = guild.channels.cache.get(sourceChannelId) || await guild.channels.fetch(sourceChannelId).catch(() => null);
+    if (!sourceChannel?.isVoiceBased?.()) return { ok: false, code: 'INVALID_MUSIC_CHANNEL' };
+
+    const targetMusicBots = [...(targetChannel.members?.values?.() || [])].filter(isMusicBotMember);
+    if (targetMusicBots.length > 1) return { ok: false, code: 'AMBIGUOUS_TARGET_BOTS', sourceChannel, targetChannel };
+    if (targetMusicBots.length === 1) {
+      const musicBot = targetMusicBots[0];
+      const nicknameSync = await syncMusicBotNicknameForRoom(guild, targetChannel, options.reason || 'Sync music bot nickname', musicBot);
+      return { ok: true, alreadyPresent: true, moved: false, musicBot, sourceChannel, targetChannel, nicknameSync };
+    }
+    if (sourceChannel.id === targetChannel.id) return { ok: false, code: 'TARGET_IS_MUSIC_CHANNEL', sourceChannel, targetChannel };
+
+    const permissionError = getMusicMovePermissionError(guild, sourceChannel, targetChannel);
+    if (permissionError) return { ok: false, code: 'MISSING_PERMISSIONS', error: permissionError, sourceChannel, targetChannel };
+
+    const sourceBots = [...(sourceChannel.members?.values?.() || [])]
+      .filter(member => member?.voice?.channelId === sourceChannel.id && isMusicBotMember(member));
+    if (!sourceBots.length) return { ok: false, code: 'MUSIC_BOT_NOT_FOUND', sourceChannel, targetChannel };
+    if (sourceBots.length > 1) return { ok: false, code: 'AMBIGUOUS_SOURCE_BOTS', sourceChannel, targetChannel };
+
+    const musicBot = sourceBots[0];
+    const moved = await musicBot.voice?.setChannel?.(targetChannel, options.reason || 'Move music bot to voice room').then(() => true).catch(() => false);
+    if (!moved) return { ok: false, code: 'MOVE_FAILED', musicBot, sourceChannel, targetChannel };
+    const nicknameSync = await syncMusicBotNicknameForRoom(guild, targetChannel, options.reason || 'Sync music bot nickname', musicBot);
+    return { ok: true, alreadyPresent: false, moved: true, musicBot, sourceChannel, targetChannel, nicknameSync };
+  });
 }
 
 async function moveRoomBotsToMusicSourceBeforeDelete(guild, roomChannel, reason = 'Return music bots to source room before temp room deletion') {
@@ -5270,5 +5349,6 @@ module.exports = {
   aliases,
   execute,
   registerInteractionHandler,
-  handleVoiceStateUpdate
+  handleVoiceStateUpdate,
+  ensureMusicBotInVoiceRoom
 };
