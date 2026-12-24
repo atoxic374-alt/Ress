@@ -15,3 +15,6 @@ data/eventPhotoLines/
 
 data/responsibilitySupervisors.json
 data/responsibilitySupervisors.json.tmp
+
+# ملفات الحماية فيها بيانات أعضاء
+data/shield*

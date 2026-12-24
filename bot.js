@@ -8,6 +8,9 @@ const dotenv = require('dotenv');
 dotenv.config();
 const fs = require('fs');
 const path = require('path');
+// الرومات والرولات اللي رجّعتها الحماية لها أرقام جديدة؛ تتحدث في ملفات البيانات قبل ما يقرأها أي نظام.
+const shield = require('./commands/shield.js');
+try { shield.applyPendingRemaps(); } catch (error) { console.error('[shield] فشل تحديث الأرقام في الملفات:', error); }
 
 // تسجيل خط Cairo بجميع أوزانه عند بدء التشغيل
 require('./utils/cairoFont').ensureCairoFontsRegistered();
@@ -176,12 +179,11 @@ function startShortcutCallCooldown(guildId, userId, responsibilityName) {
 }
 const vacationManager = require('./utils/vacationManager');
 const promoteManager = require('./utils/promoteManager');
-const { getRoleEntry, addRoleEntry, getGuildRoles, findRoleByOwner, deleteRoleEntry } = require('./utils/customRolesSystem.js');
+const { getRoleEntry, addRoleEntry, getGuildRoles, findRoleByOwner, deleteRoleEntry, restoreRoleEntry } = require('./utils/customRolesSystem.js');
 const interactionRouter = require('./utils/interactionRouter');
 const { loadMapConfigsSync, writeMapConfigsQueued } = require('./utils/mapConfigStore');
 const { handleAdminApplicationInteraction } = require('./commands/admin-apply.js');
 const { restoreTopSchedules, restorePanelCleanups, handlePanelMessageDelete } = require('./commands/roles-settings.js');
-const { handleChannelDelete, handleRoleDelete } = require('./utils/protectionManager.js');
 const problemCommand = require('./commands/problem.js');
 const { getDataDir, getBotConfigPath, writeBotConfigFile } = require('./utils/storagePaths');
 const shortcutStateStore = require('./utils/responsibilityShortcutStore.js');
@@ -1194,6 +1196,8 @@ function buildGatewayIntents() {
     GatewayIntentBits.DirectMessages,
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.GuildModeration, // سجل التدقيق لحظة بلحظة، تعتمد عليه الحماية
+    GatewayIntentBits.GuildExpressions,
   ];
 
   const disabledPrivileged = String(process.env.DISABLE_PRIVILEGED_INTENTS || '').toLowerCase() === 'true';
@@ -1461,7 +1465,7 @@ client.logConfig = logConfig;
 
 // Load commands from the "commands" folder
 const commandsPath = path.join(__dirname, 'commands');
-const DISABLED_COMMAND_FILES = new Set(['masoul.js', 'backup.js', 'report.js', 'call.js', 'protection.js', 'notifications.js', 'cooldown.js']);
+const DISABLED_COMMAND_FILES = new Set(['masoul.js', 'report.js', 'call.js', 'notifications.js', 'cooldown.js']);
 const commandFiles = fs.readdirSync(commandsPath)
   .filter(file => file.endsWith('.js') && !DISABLED_COMMAND_FILES.has(file));
 
@@ -3025,34 +3029,23 @@ client.on('roleUpdate', async (oldRole, newRole) => {
         console.error('❌ خطأ في معالجة تحديث الرول:', error);
     }
 });
-client.on('channelDelete', channel => {
-
-  try {
-
-    handleChannelDelete(channel);
-
-  } catch (error) {
-
-    console.error('❌ خطأ في حماية القنوات:', error);
-
-  }
-
-});
-
 client.on('roleDelete', role => {
 
   try {
 
-    handleRoleDelete(role);
     const roleEntry = getRoleEntry(role.id);
     if (roleEntry) {
       deleteRoleEntry(role.id, role.client?.user?.id || 'system');
       console.log(`🧹 تم حذف بيانات الرول الخاص المحذوف: ${role.name} (${role.id})`);
+      // إذا رجّعته الحماية، يرجع لصاحبه بالرقم الجديد.
+      shield.whenRestored(role.guild.id, role.id).then(newId => {
+        if (newId && restoreRoleEntry(role.id, newId)) console.log(`🛡️ رجعت بيانات الرول الخاص: ${role.name} (${newId})`);
+      }).catch(error => console.error('❌ خطأ في إرجاع بيانات الرول الخاص:', error));
     }
 
   } catch (error) {
 
-    console.error('❌ خطأ في حماية الرولات:', error);
+    console.error('❌ خطأ في معالجة حذف الرول:', error);
 
   }
 
@@ -7376,6 +7369,7 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 async function startBot() {
+    await shield.applyPendingDatabaseRemaps().catch(error => console.error('[shield] فشل تحديث الأرقام في القاعدة:', error));
     await safeInitializeMainDatabase('pre-login', 12000);
     
     const respPath = DATA_FILES.responsibilities;

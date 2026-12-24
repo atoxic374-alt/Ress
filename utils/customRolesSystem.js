@@ -164,16 +164,17 @@ function deleteRoleEntry(roleId, deletedBy) {
   return deletedEntry;
 }
 
-function restoreRoleEntry(roleId) {
+function restoreRoleEntry(roleId, newRoleId = roleId) {
   const data = getRolesData();
   const entry = data.deleted[roleId];
   if (!entry) return null;
   const restored = {
-    ...entry
+    ...entry,
+    roleId: newRoleId
   };
   delete restored.deletedAt;
   delete restored.deletedBy;
-  data.roles[roleId] = restored;
+  data.roles[newRoleId] = restored;
   delete data.deleted[roleId];
   scheduleRolesSave();
   return restored;
