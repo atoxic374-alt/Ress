@@ -478,40 +478,6 @@ const muteRemovalWarned = new Set();
     // Track users for whom we have already logged a role re-addition event to prevent spamming logs.
     const roleReaddWarned = new Set();
 
-// Register global message and voice handlers once per client.  We
-// attach handlers lazily when the first problem is created.  This
-// prevents multiple listeners from being added if the command is used
-// multiple times.
-function registerProblemListeners(client) {
-  if (client._problemListenersInitialized) return;
-  client._problemListenersInitialized = true;
-  client.on('messageCreate', (msg) => handleMessage(msg, client));
-  client.on('voiceStateUpdate', (oldState, newState) => handleVoice(oldState, newState, client));
-  // Monitor role removals: re-apply mute role if removed by unauthorized user
-  client.on('guildMemberUpdate', (oldMember, newMember) => handleMemberUpdate(oldMember, newMember, client));
-  // Periodically clear expired channel locks.  We use a timer rather than
-  // scheduling individual timeouts to reduce overhead.  This runs every
-  // minute and removes overrides whose expiry has passed.
-  setInterval(() => {
-    const now = Date.now();
-    for (const [key, lock] of channelLocks.entries()) {
-      if (now >= lock.expiresAt) {
-        channelLocks.delete(key);
-        // key format is channelId:userId
-        const [channelId, userId] = key.split(':');
-        const guild = client.guilds.cache.get(lock.guildId);
-        if (guild) {
-          const channel = guild.channels.cache.get(channelId);
-          if (channel) {
-            // Remove permission override if it exists
-            channel.permissionOverwrites.delete(userId).catch(() => {});
-          }
-        }
-      }
-    }
-  }, 60 * 1000);
-}
-
 // Utility: generate problem key for two user IDs (order independent)
 function getProblemKey(id1, id2, guildId = null) {
   const pair = [id1, id2].sort().join('|');

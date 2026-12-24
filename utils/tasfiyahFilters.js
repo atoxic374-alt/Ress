@@ -81,12 +81,13 @@ function selectByFilters(stats, { modes = [], custom = null, match = 'any' } = {
     return new Set(sets.flatMap((set) => [...set]));
 }
 
+function normalizeDigits(input) {
+    return String(input ?? '').replace(/[٠-٩]/g, (digit) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(digit)));
+}
+
 // يرجع null للحقل الفارغ و NaN للقيمة غير الصالحة. يدعم الأرقام العربية.
 function parseLimit(input, { integer = false } = {}) {
-    const text = String(input ?? '')
-        .replace(/[٠-٩]/g, (digit) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(digit)))
-        .replace(/٫/g, '.')
-        .trim();
+    const text = normalizeDigits(input).replace(/٫/g, '.').trim();
     if (!text) return null;
     if (!(integer ? /^\d{1,9}$/ : /^\d{1,6}(\.\d{1,4})?$/).test(text)) return NaN;
     return Number(text);
@@ -127,6 +128,7 @@ module.exports = {
     AUDIT_RETENTION_MS,
     FILTER_MODES,
     MIN_ROLE_AGE_MS,
+    normalizeDigits,
     parseLimit,
     resolveOldestRoleAge,
     resolveRoleAge,

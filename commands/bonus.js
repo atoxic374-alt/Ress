@@ -3,8 +3,6 @@ const {
   AuditLogEvent, ChannelType, ModalBuilder, RoleSelectMenuBuilder, StringSelectMenuBuilder,
   TextInputBuilder, TextInputStyle, UserSelectMenuBuilder, PermissionsBitField,
 } = require('discord.js');
-const fs = require('fs');
-const path = require('path');
 const { getDatabase, dbManager } = require('../utils/database');
 const { createBonusManager, BONUS_METRICS } = require('../utils/bonusManager');
 const { buildBonusTopImage, normalizeHex } = require('../utils/bonusTopRenderer');
@@ -14,7 +12,7 @@ const colorManager = require('../utils/colorManager');
 const interactionRouter = require('../utils/interactionRouter');
 const name = 'bonus';
 const aliases = [];
-const roleHistoryPath = path.join(__dirname, '..', 'data', 'roleGrantHistory.json');
+const { getGuildRoleHistory } = require('../utils/roleGrantHistory.js');
 const activeAddFlows = new Map();
 const pendingRuleChanges = new Map();
 const voiceSessions = new Map();
@@ -48,7 +46,6 @@ let boundClient = null;
 let voiceInterval = null;
 let boardRefreshInterval = null;
 let lastEventPruneAt = 0;
-let roleHistoryCache = { mtime: 0, value: {} };
 let lastVoiceCleanupAt = 0;
 
 async function withMemberLock(guildId, userId, operation) {
@@ -162,25 +159,12 @@ function cleanupBonusCaches(now = Date.now()) {
   if (auditFilterState.size > 500) auditFilterState.clear();
 }
 
-function readRoleHistory(guildId, userId) {
-  try {
-    const stat = fs.statSync(roleHistoryPath);
-    if (roleHistoryCache.mtime !== stat.mtimeMs) {
-      roleHistoryCache = { mtime: stat.mtimeMs, value: JSON.parse(fs.readFileSync(roleHistoryPath, 'utf8')) };
-    }
-    const record = roleHistoryCache.value?.[String(guildId)]?.[String(userId)];
-    return record && typeof record === 'object' ? record : {};
-  } catch {
-    return {};
-  }
-}
-
 async function readRoleHistoryForMember(guild, member) {
   const cacheKey = idKey(guild.id, member.id);
   const cached = roleAuditCache.get(cacheKey);
   if (cached && Date.now() - cached.checkedAt < 60000) return { ...cached.values };
   const manager = getManager();
-  const history = { ...readRoleHistory(guild.id, member.id) };
+  const history = { ...getGuildRoleHistory(guild.id)[member.id] };
   const groups = await manager.listGroups(guild.id, true).catch(() => []);
   const heldGroupRoles = groups.map(group => String(group.role_id)).filter(roleId => member.roles?.cache?.has(roleId));
   const persistedHistory = await manager.getRoleGrantHistory(guild.id, member.id, heldGroupRoles).catch(() => ({}));

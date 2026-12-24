@@ -7,6 +7,7 @@ const moment = require('moment-timezone');
 const { buildTopSummaryImage } = require('../utils/topSummaryRenderer.js');
 const { getGuildBannerHexFast } = require('../utils/guildBannerColor.js');
 const topsCommand = require('./tops.js');
+const { normalizeDigits } = require('../utils/tasfiyahFilters.js');
 
 const name = 'تفاعلي';
 const aliases = ['تواجدي', 'me'];
@@ -164,34 +165,62 @@ function getLiveVoiceDuration(userId, fromTimestamp) {
     return 0;
 }
 
-function buildActivityComponents(userId, activePeriod, isAfterSelected, disabled = false) {
-    const buttonRow = new ActionRowBuilder()
+// الفترات ونافذة «بعد تاريخ» مشتركة مع أمر تصفيه، فأي تعديل هنا ينعكس على الأمرين.
+const ACTIVITY_PERIODS = {
+    daily: { label: 'Day', emoji: '<:emoji_50:1430788365069848596>' },
+    weekly: { label: 'Week', emoji: '<:emoji_49:1430788330416640000>' },
+    monthly: { label: 'Month', emoji: '<:emoji_48:1430788303317368924>' },
+    total: { label: 'All', emoji: '<:emoji_22:1463536623730954376>' },
+    after: { label: 'After Date', emoji: '<:emoji_19:1457493164826034186>' }
+};
+
+function buildAfterDateModal(customId) {
+    const input = (id, label, options = {}) => {
+        const component = new TextInputBuilder()
+            .setCustomId(id)
+            .setLabel(label)
+            .setStyle(TextInputStyle.Short)
+            .setRequired(options.required !== false);
+        if (options.placeholder) component.setPlaceholder(options.placeholder);
+        if (options.value) component.setValue(options.value);
+        return new ActionRowBuilder().addComponents(component);
+    };
+    return new ModalBuilder()
+        .setCustomId(customId)
+        .setTitle('بعد تاريخ محدد')
         .addComponents(
-            new ButtonBuilder()
-                .setCustomId(`activity_daily_${userId}`)
-                .setLabel('Day')
-                .setEmoji('<:emoji_50:1430788365069848596>')
-                .setStyle(activePeriod === 'daily' ? ButtonStyle.Primary : ButtonStyle.Secondary)
-                .setDisabled(disabled),
-            new ButtonBuilder()
-                .setCustomId(`activity_weekly_${userId}`)
-                .setLabel('Week')
-                .setEmoji('<:emoji_49:1430788330416640000>')
-                .setStyle(activePeriod === 'weekly' ? ButtonStyle.Primary : ButtonStyle.Secondary)
-                .setDisabled(disabled),
-            new ButtonBuilder()
-                .setCustomId(`activity_monthly_${userId}`)
-                .setLabel('Month')
-                .setEmoji('<:emoji_48:1430788303317368924>')
-                .setStyle(activePeriod === 'monthly' ? ButtonStyle.Primary : ButtonStyle.Secondary)
-                .setDisabled(disabled),
-            new ButtonBuilder()
-                .setCustomId(`activity_total_${userId}`)
-                .setLabel('All')
-                .setEmoji('<:emoji_22:1463536623730954376>')
-                .setStyle(activePeriod === 'total' ? ButtonStyle.Primary : ButtonStyle.Secondary)
-                .setDisabled(disabled)
+            input('after_date_month', 'الشهر (1-12)', { placeholder: 'مثال: 9' }),
+            input('after_date_day', 'اليوم (1-31)', { placeholder: 'مثال: 25' }),
+            input('after_date_year', 'السنة', { value: String(moment().tz('Asia/Riyadh').year()) }),
+            input('after_date_time', 'الوقت (اختياري) مثل 10pm أو 9am', { required: false, placeholder: 'اتركه فارغًا لبدء اليوم' })
         );
+}
+
+// يرجع { date } أو { error } برسالة جاهزة للعرض.
+function readAfterDateModal(fields) {
+    const read = (id) => normalizeDigits(fields.getTextInputValue(id)).trim();
+    const month = parseInt(read('after_date_month'), 10);
+    const day = parseInt(read('after_date_day'), 10);
+    const year = parseInt(read('after_date_year'), 10);
+    if (!month || month < 1 || month > 12) return { error: '❌ الشهر غير صحيح. أدخل رقم بين 1 و 12.' };
+    if (!day || day < 1 || day > 31) return { error: '❌ اليوم غير صحيح. أدخل رقم بين 1 و 31.' };
+    if (!year || year < 1970 || year > 3000) return { error: '❌ السنة غير صحيحة.' };
+    const time = parseTimeInput(read('after_date_time'));
+    if (!time) return { error: '❌ صيغة الوقت غير صحيحة. مثال: 10pm أو 9am أو 14:30.' };
+    const date = moment.tz({ year, month: month - 1, day, hour: time.hour, minute: time.minute }, 'Asia/Riyadh');
+    if (!date.isValid() || date.month() !== month - 1 || date.date() !== day) {
+        return { error: '❌ التاريخ غير صحيح. تحقق من اليوم والشهر.' };
+    }
+    return { date };
+}
+
+function buildActivityComponents(userId, activePeriod, isAfterSelected, disabled = false) {
+    const buttonRow = new ActionRowBuilder().addComponents(['daily', 'weekly', 'monthly', 'total'].map((period) => new ButtonBuilder()
+        .setCustomId(`activity_${period}_${userId}`)
+        .setLabel(ACTIVITY_PERIODS[period].label)
+        .setEmoji(ACTIVITY_PERIODS[period].emoji)
+        .setStyle(activePeriod === period ? ButtonStyle.Primary : ButtonStyle.Secondary)
+        .setDisabled(disabled)));
 
     const menuRow = new ActionRowBuilder().addComponents(
         new StringSelectMenuBuilder()
@@ -333,46 +362,7 @@ async function showActivityStats(message, user, member, period = 'weekly', clien
                 return;
             }
             if (interaction.customId === `activity_after_menu_${user.id}`) {
-                const currentYear = moment().tz('Asia/Riyadh').year();
-                const modal = new ModalBuilder()
-                    .setCustomId(`activity_after_date_modal_${user.id}_${message.author.id}_${response.id}`)
-                    .setTitle('بعد تاريخ محدد');
-
-                const monthInput = new TextInputBuilder()
-                    .setCustomId('after_date_month')
-                    .setLabel('الشهر (1-12)')
-                    .setStyle(TextInputStyle.Short)
-                    .setRequired(true)
-                    .setPlaceholder('مثال: 9');
-
-                const dayInput = new TextInputBuilder()
-                    .setCustomId('after_date_day')
-                    .setLabel('اليوم (1-31)')
-                    .setStyle(TextInputStyle.Short)
-                    .setRequired(true)
-                    .setPlaceholder('مثال: 25');
-
-                const yearInput = new TextInputBuilder()
-                    .setCustomId('after_date_year')
-                    .setLabel('السنة')
-                    .setStyle(TextInputStyle.Short)
-                    .setRequired(true)
-                    .setValue(String(currentYear));
-
-                const timeInput = new TextInputBuilder()
-                    .setCustomId('after_date_time')
-                    .setLabel('الوقت (اختياري) مثل 10pm أو 9am')
-                    .setStyle(TextInputStyle.Short)
-                    .setRequired(false)
-                    .setPlaceholder('اتركه فارغًا لبدء اليوم');
-
-                modal.addComponents(
-                    new ActionRowBuilder().addComponents(monthInput),
-                    new ActionRowBuilder().addComponents(dayInput),
-                    new ActionRowBuilder().addComponents(yearInput),
-                    new ActionRowBuilder().addComponents(timeInput)
-                );
-
+                const modal = buildAfterDateModal(`activity_after_date_modal_${user.id}_${message.author.id}_${response.id}`);
                 void interaction.showModal(modal).catch(error => console.error('تعذر فتح نموذج التاريخ:', error));
                 return;
             }
@@ -469,6 +459,10 @@ module.exports = {
     name,
     aliases,
     execute,
+    ACTIVITY_PERIODS,
+    buildAfterDateModal,
+    readAfterDateModal,
+    getLiveVoiceDuration,
     async handleModalSubmit(interaction, client) {
         if (!interaction.customId.startsWith('activity_after_date_modal_')) return;
         const modalParts = interaction.customId.split('_');
@@ -484,36 +478,9 @@ module.exports = {
             return;
         }
 
-        const monthInput = interaction.fields.getTextInputValue('after_date_month').trim();
-        const dayInput = interaction.fields.getTextInputValue('after_date_day').trim();
-        const yearInput = interaction.fields.getTextInputValue('after_date_year').trim();
-        const timeInput = interaction.fields.getTextInputValue('after_date_time').trim();
-
-        const month = parseInt(monthInput, 10);
-        const day = parseInt(dayInput, 10);
-        const year = parseInt(yearInput, 10);
-        if (!month || month < 1 || month > 12) {
-            await interaction.reply({ content: '❌ الشهر غير صحيح. أدخل رقم بين 1 و 12.', ephemeral: true });
-            return;
-        }
-        if (!day || day < 1 || day > 31) {
-            await interaction.reply({ content: '❌ اليوم غير صحيح. أدخل رقم بين 1 و 31.', ephemeral: true });
-            return;
-        }
-        if (!year || year < 1970 || year > 3000) {
-            await interaction.reply({ content: '❌ السنة غير صحيحة.', ephemeral: true });
-            return;
-        }
-
-        const timeParts = timeInput ? parseTimeInput(timeInput) : { hour: 0, minute: 0 };
-        if (!timeParts) {
-            await interaction.reply({ content: '❌ صيغة الوقت غير صحيحة. مثال: 10pm أو 9am أو 14:30.', ephemeral: true });
-            return;
-        }
-
-        const dateMoment = moment.tz({ year, month: month - 1, day, hour: timeParts.hour, minute: timeParts.minute }, 'Asia/Riyadh');
-        if (!dateMoment.isValid() || dateMoment.month() !== month - 1 || dateMoment.date() !== day) {
-            await interaction.reply({ content: '❌ التاريخ غير صحيح. تحقق من اليوم والشهر.', ephemeral: true });
+        const { date: dateMoment, error } = readAfterDateModal(interaction.fields);
+        if (error) {
+            await interaction.reply({ content: error, ephemeral: true });
             return;
         }
 

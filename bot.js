@@ -185,6 +185,7 @@ const { loadMapConfigsSync, writeMapConfigsQueued } = require('./utils/mapConfig
 const { handleAdminApplicationInteraction } = require('./commands/admin-apply.js');
 const { restoreTopSchedules, restorePanelCleanups, handlePanelMessageDelete } = require('./commands/roles-settings.js');
 const problemCommand = require('./commands/problem.js');
+const { recordRoleChanges } = require('./utils/roleGrantHistory.js');
 const { getDataDir, getBotConfigPath, writeBotConfigFile } = require('./utils/storagePaths');
 const shortcutStateStore = require('./utils/responsibilityShortcutStore.js');
 const shortcutStore = shortcutStateStore.loadShortcutStore();
@@ -4015,10 +4016,6 @@ client.on('messageDeleteBulk', async messages => {
 // نظام الحماية ضد إعادة الرولات المسحوبة (للداون والإجازات والمحظورين من الترقيات)
 client.on('guildMemberUpdate', async (oldMember, newMember) => {
     try {
-        if (problemCommand && typeof problemCommand.handleMemberUpdate === 'function') {
-            await problemCommand.handleMemberUpdate(oldMember, newMember, client);
-        }
-
         const userId = newMember.id;
         const oldRoles = oldMember.roles.cache;
         const newRoles = newMember.roles.cache;
@@ -4032,6 +4029,10 @@ client.on('guildMemberUpdate', async (oldMember, newMember) => {
         }
         // أغلب تحديثات العضو (لقب، صورة، تايم أوت...) لا تغيّر الرولات: لا حاجة لباقي الفحوصات الثقيلة
         if (addedRoles.size === 0 && removedRoles.size === 0) return;
+        // نظام المشاكل يهتم بتغيّر الرولات فقط، ويقرأ إعداداته من القرص في كل استدعاء
+        if (problemCommand && typeof problemCommand.handleMemberUpdate === 'function') {
+            await problemCommand.handleMemberUpdate(oldMember, newMember, client);
+        }
         if (addedRoles.size > 0) {
             const mentionCommand = client.commands.get('mention');
             if (mentionCommand?.handleMemberRoleUpdate) void mentionCommand.handleMemberRoleUpdate(oldMember, newMember, client).catch(error => console.error('[Mention] guildMemberUpdate dispatch failed:', error));
@@ -4074,35 +4075,7 @@ client.on('guildMemberUpdate', async (oldMember, newMember) => {
 
             if (addedRoles.size > 0 || removedRoles.size > 0) {
 
-                const grantHistory = readJSONFile(DATA_FILES.roleGrantHistory, {});
-
-                if (!grantHistory[newMember.guild.id]) grantHistory[newMember.guild.id] = {};
-
-                if (!grantHistory[newMember.guild.id][userId]) grantHistory[newMember.guild.id][userId] = {};
-
-                const userHistory = grantHistory[newMember.guild.id][userId];
-
-                const now = Date.now();
-
-                for (const [roleId] of addedRoles) {
-
-                    userHistory[roleId] = now;
-
-                }
-
-                for (const [roleId] of removedRoles) {
-
-                    delete userHistory[roleId];
-
-                }
-
-                if (Object.keys(userHistory).length === 0) {
-
-                    delete grantHistory[newMember.guild.id][userId];
-
-                }
-
-                writeJSONFile(DATA_FILES.roleGrantHistory, grantHistory);
+                recordRoleChanges(newMember.guild.id, userId, addedRoles.keys(), removedRoles.keys());
 
             }
 

@@ -1715,26 +1715,59 @@ class DatabaseManager {
         }
     }
 
-    // نشاط الشهر لعدة أعضاء باستعلام واحد لكل 400 عضو. يرمي الخطأ عمدًا بدل إرجاع أصفار،
-    // لأن التصفية تعتمد عليه ولا يصح اعتبار عطل القراءة خمولًا.
-    async getMonthlyStatsBulk(userIds, guildId) {
-        const monthStart = moment().tz('Asia/Riyadh').startOf('month').format('YYYY-MM-DD');
+    // نشاط عدة أعضاء باستعلام واحد لكل 400 عضو، بنفس حدود الفترات في getDailyStats/getWeeklyStats/
+    // getMonthlyStats/getUserStats التي يعرضها أمر تواجدي.
+    // يرمي الخطأ عمدًا بدل إرجاع أصفار، لأن التصفية لا يصح أن تعتبر عطل القراءة خمولًا.
+    // period: daily | weekly | monthly | total | after (مع after: moment بتوقيت الرياض)
+    async getActivityBulk(userIds, guildId, period, after = null) {
+        const now = moment().tz('Asia/Riyadh');
+        const starts = {
+            daily: () => now,
+            weekly: () => now.clone().startOf('week'),
+            monthly: () => now.clone().startOf('month'),
+            after: () => after
+        };
+        if (period !== 'total' && !starts[period]?.()) throw new Error(`فترة غير معروفة: ${period}`);
+        const fromDate = period === 'total' ? null : starts[period]().format('YYYY-MM-DD');
+        // عند تحديد ساعة: صوت اليوم الأول من voice_sessions (فيها وقت البداية)، وباقي الأيام من النشاط اليومي،
+        // لأن الجلسات القديمة قد تُؤرشف وتُحذف فيظهر النشيط كأنه خامل.
+        const partialDay = period === 'after' && after.valueOf() !== after.clone().startOf('day').valueOf();
+        const voiceFrom = partialDay ? after.clone().add(1, 'day').format('YYYY-MM-DD') : fromDate;
+
         const result = new Map();
         for (let index = 0; index < userIds.length; index += 400) {
             const chunk = userIds.slice(index, index + 400);
             const marks = chunk.map(() => '?').join(',');
-            const rows = await this.all(`
-                SELECT user_id AS userId, SUM(voice_time) AS voiceTime, SUM(messages) AS messages
-                FROM (
-                    SELECT user_id, voice_time, messages FROM guild_daily_activity
-                    WHERE guild_id = ? AND user_id IN (${marks}) AND date >= ?
-                    UNION ALL
-                    SELECT user_id, voice_time, messages FROM daily_activity
-                    WHERE user_id IN (${marks}) AND date >= ?
-                )
+            const rows = period === 'total'
+                ? await this.all(`
+                    SELECT user_id AS userId, total_voice_time AS voiceTime, total_messages AS messages
+                    FROM user_totals WHERE user_id IN (${marks})
+                `, chunk)
+                : await this.all(`
+                    SELECT user_id AS userId, SUM(messages) AS messages,
+                           SUM(CASE WHEN date >= ? THEN voice_time ELSE 0 END) AS voiceTime
+                    FROM (
+                        SELECT user_id, date, voice_time, messages FROM guild_daily_activity
+                        WHERE guild_id = ? AND user_id IN (${marks}) AND date >= ?
+                        UNION ALL
+                        SELECT user_id, date, voice_time, messages FROM daily_activity
+                        WHERE user_id IN (${marks}) AND date >= ?
+                    )
+                    GROUP BY user_id
+                `, [voiceFrom, guildId, ...chunk, fromDate, ...chunk, fromDate]);
+            for (const row of rows) {
+                result.set(row.userId, { voiceTime: row.voiceTime || 0, messages: row.messages || 0 });
+            }
+            if (!partialDay) continue;
+            const sessions = await this.all(`
+                SELECT user_id AS userId, SUM(duration) AS voiceTime FROM voice_sessions
+                WHERE user_id IN (${marks}) AND (guild_id = ? OR guild_id IS NULL) AND date = ? AND start_time >= ?
                 GROUP BY user_id
-            `, [guildId, ...chunk, monthStart, ...chunk, monthStart]);
-            for (const row of rows) result.set(row.userId, row);
+            `, [...chunk, guildId, fromDate, after.valueOf()]);
+            for (const row of sessions) {
+                const known = result.get(row.userId) || { voiceTime: 0, messages: 0 };
+                result.set(row.userId, { ...known, voiceTime: known.voiceTime + (row.voiceTime || 0) });
+            }
         }
         return result;
     }

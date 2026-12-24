@@ -24,7 +24,7 @@ const activeRolePlacementSchedules = new Map();
 const rolePositionQueues = new Map();
 const restoreSessions = new Map();
 const adminRolesPath = path.join(__dirname, '..', 'data', 'adminRoles.json');
-const roleGrantHistoryPath = path.join(__dirname, '..', 'data', 'roleGrantHistory.json');
+const { getRoleGrantHistory } = require('../utils/roleGrantHistory.js');
 const REQUEST_REAPPLY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const PRIVATE_ROLE_TOP_MIN_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 const RESTORE_PAGE_SIZE = 25;
@@ -755,19 +755,6 @@ async function sumActivity(userIds, resetDate) {
   return { voice: totalVoice, messages: totalMessages };
 }
 
-function readRoleGrantHistory() {
-  try {
-    if (!fs.existsSync(roleGrantHistoryPath)) return {};
-    const raw = fs.readFileSync(roleGrantHistoryPath, 'utf8');
-    if (!raw || !raw.trim()) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch (error) {
-    console.error('❌ فشل قراءة roleGrantHistory أثناء حساب توب الرولات الخاصة:', error);
-    return {};
-  }
-}
-
 function resolveMemberRoleAssignedAt(roleEntry, guildId, memberId, grantHistory) {
   const metaAssignedAt = Number(roleEntry?.memberMeta?.[memberId]?.assignedAt || 0);
   if (Number.isFinite(metaAssignedAt) && metaAssignedAt > 0) return metaAssignedAt;
@@ -830,7 +817,7 @@ async function sendTopRolesPanel(guild, channel, guildConfig) {
 
 async function getRankedSpecialRoles(guild, guildConfig) {
   const roles = getGuildRoles(guild.id);
-  const grantHistory = readRoleGrantHistory();
+  const grantHistory = getRoleGrantHistory();
   const ranked = [];
 
   for (const roleEntry of roles) {

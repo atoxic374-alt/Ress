@@ -8,7 +8,8 @@ const { isChannelBlocked } = require('./chatblock.js');
 const { getDatabase } = require('../utils/database.js');
 const promoteManager = require('../utils/promoteManager');
 const respCommand = require('./resp.js');
-const { getActivityPeriodStart, getLiveVoiceDuration } = require('../utils/activityTime.js');
+const { ACTIVITY_PERIODS, buildAfterDateModal, getLiveVoiceDuration, readAfterDateModal } = require('./activity-stats.js');
+const { getGuildRoleHistory } = require('../utils/roleGrantHistory.js');
 const {
     AUDIT_RETENTION_MS,
     FILTER_MODES,
@@ -26,7 +27,6 @@ const dataDir = typeof getDataDir === 'function' ? getDataDir() : path.join(__di
 const interactiveRolesPath = path.join(dataDir, 'interactiveRoles.json');
 const adminApplicationsPath = path.join(dataDir, 'adminApplications.json');
 const responsibilitiesPath = path.join(dataDir, 'responsibilities.json');
-const roleGrantHistoryPath = path.join(dataDir, 'roleGrantHistory.json');
 const undoOperationsPath = path.join(dataDir, 'tasfiyahUndo.json');
 const tasfiyahConfigPath = path.join(dataDir, 'tasfiyahConfig.json');
 let cachedAdminApplications = null;
@@ -250,6 +250,9 @@ async function undoRemovedRoles(guild, removedRoleEntries = [], removedMembers =
         }
         if (restorable.length > 0 || missing.length === 0) success += 1;
     });
+
+    // حتى يُقرأ التراجع كإرجاع لا كمنح جديد، فلا يُستبعد العضو كأنه لم يكمل يومين.
+    auditGrantCache.delete(guild.id);
 
     const responsibilityResult = await restoreMembersToResponsibilities(removedMembers, client);
     if (responsibilityResult.restored > 0 && typeof respCommand.updateEmbedMessage === 'function' && client) {
@@ -1278,7 +1281,9 @@ const EMOJI_NEXT = '<:emoji_14:1429263186539974708>';
 
 // الجلسة الكاملة: اختيار الرولات ← قائمة الأعضاء ← معاينة ← تنفيذ ← رجوع للقائمة لجولة جديدة.
 async function runTasfiyahSession(message, client, options) {
-    const ctx = { message, client, guild: message.guild, options, sentMessage: null, queue: null, rounds: 0, totalRemoved: 0 };
+    const ctx = { message, client, guild: message.guild, options, sentMessage: null, queue: null, rounds: 0, totalRemoved: 0, period: { type: 'monthly', after: null } };
+    // يبدأ فحص السجل من الآن في الخلفية، فيكون جاهزًا غالبًا عند الانتهاء من اختيار الرولات.
+    void getAuditGrants(message.guild);
     try {
         ctx.sentMessage = await message.channel.send(notice('⏳ جاري تحميل الأعضاء والرولات...'));
         ctx.membersComplete = await ensureMembersLoaded(message.guild, options.refreshMembers);
@@ -1397,19 +1402,10 @@ function sessionEndPayload(ctx) {
 }
 
 async function loadMemberStats(ctx, selectedRoleIds) {
-    const { guild, message, client } = ctx;
-    const dbManager = getDatabase();
-    if (!dbManager?.isInitialized) return { error: 'قاعدة البيانات غير متاحة.' };
+    const { guild, message } = ctx;
+    if (!getDatabase()?.isInitialized) return { error: 'قاعدة البيانات غير متاحة.' };
 
-    let history = {};
-    try {
-        if (fs.existsSync(roleGrantHistoryPath)) {
-            history = JSON.parse(fs.readFileSync(roleGrantHistoryPath, 'utf8'))?.[guild.id] || {};
-        }
-    } catch (error) {
-        console.error('Error reading role grant history in tasfiyah:', error);
-    }
-
+    const history = getGuildRoleHistory(guild.id);
     if (!ctx.membersComplete) await fetchRecordedMembers(guild, selectedRoleIds, history);
     const roleSet = new Set(selectedRoleIds);
     const holders = [...guild.members.cache.values()]
@@ -1437,35 +1433,42 @@ async function loadMemberStats(ctx, selectedRoleIds) {
             excluded.tooNew += 1;
             continue;
         }
-        eligible.push({ member, heldRoleIds, roleAge });
+        eligible.push({
+            member,
+            roleAge,
+            roleNames: heldRoleIds.map((roleId) => guild.roles.cache.get(roleId)?.name).filter(Boolean).join(', ')
+        });
     }
 
-    // استعلام واحد للجميع. إذا فشل نوقف التصفية بدل اعتبار نشاط الأعضاء صفرًا.
-    let activity;
     try {
-        activity = await dbManager.getMonthlyStatsBulk(eligible.map((item) => item.member.id), guild.id);
+        return { stats: await measureActivity(ctx, eligible), excluded };
     } catch (error) {
         console.error('Tasfiyah stats query failed:', error);
         return { error: 'تعذر قراءة نشاط الأعضاء، فتم إيقاف التصفية حتى لا تُحسب النشاطات صفرًا.' };
     }
+}
 
-    const monthStart = getActivityPeriodStart('monthly', now);
-    const stats = eligible.map(({ member, heldRoleIds, roleAge }) => {
-        const row = activity.get(member.id);
-        const sessionGuildId = client.voiceSessions?.get(member.id)?.guildId;
-        const live = sessionGuildId && sessionGuildId !== guild.id ? 0 : getLiveVoiceDuration(client, member.id, monthStart, now);
-        const voiceTime = Math.max(0, Number(row?.voiceTime) || 0) + live;
-        const messages = Math.max(0, Math.floor(Number(row?.messages) || 0));
-        return {
-            member,
-            voiceTime,
-            messages,
-            roleAge,
-            score: Math.floor(voiceTime / 60000) + messages,
-            roleNames: heldRoleIds.map((roleId) => guild.roles.cache.get(roleId)?.name).filter(Boolean).join(', ')
-        };
-    }).sort((a, b) => b.score - a.score);
-    return { stats, excluded };
+// يحسب نشاط الأعضاء في الفترة المختارة ويرتبهم من الأقل نشاطًا. يرمي الخطأ إذا فشلت القراءة.
+async function measureActivity(ctx, items) {
+    const { guild, client } = ctx;
+    const { type, after } = ctx.period;
+    const activity = await getDatabase().getActivityBulk(items.map((item) => item.member.id), guild.id, type, after);
+    return items.map((item) => {
+        const row = activity.get(item.member.id);
+        const sessionGuildId = client.voiceSessions?.get(item.member.id)?.guildId;
+        const live = sessionGuildId && sessionGuildId !== guild.id
+            ? 0
+            : getLiveVoiceDuration(item.member.id, after ? after.valueOf() : 0);
+        const voiceTime = (Number(row?.voiceTime) || 0) + live;
+        const messages = Number(row?.messages) || 0;
+        return { ...item, voiceTime, messages, score: Math.floor(voiceTime / 60000) + messages };
+    }).sort((a, b) => a.score - b.score || b.roleAge.age - a.roleAge.age);
+}
+
+function describePeriod(period) {
+    if (period.type !== 'after') return ACTIVITY_PERIODS[period.type].label;
+    const midnight = period.after.hour() === 0 && period.after.minute() === 0;
+    return `After ${period.after.format(midnight ? 'YYYY-MM-DD' : 'YYYY-MM-DD hh:mm A')}`;
 }
 
 function formatRoleAge(roleAge) {
@@ -1484,9 +1487,26 @@ function describeFilters(filters) {
     }).join('  +  ');
 }
 
-// يعرض نافذة الحدود المخصصة، وتدخل نتيجتها في طابور الجلسة حتى لا تتجمد القائمة لو أُغلقت النافذة.
-async function openCustomModal(ctx, interaction, current) {
-    const modalId = `tasfiyah_custom_${interaction.id}`;
+// تدخل نتيجة النافذة في طابور الجلسة حتى لا تتجمد القائمة لو أُغلقت النافذة بدون إرسال.
+async function openModal(ctx, interaction, modal) {
+    const modalId = modal.data.custom_id;
+    try {
+        await interaction.showModal(modal);
+    } catch (error) {
+        console.warn('Tasfiyah modal failed:', error?.code || error?.message);
+        return;
+    }
+    interaction.awaitModalSubmit({
+        time: 3 * 60 * 1000,
+        filter: (submit) => submit.customId === modalId && submit.user.id === interaction.user.id
+    }).then((submit) => {
+        if (ctx.queue.closed) return submit.reply({ content: '**انتهت جلسة التصفية.**', ephemeral: true });
+        ctx.queue.push(submit);
+        return null;
+    }).catch(() => {});
+}
+
+function buildCustomModal(interaction, current) {
     const input = (customId, label, value, placeholder) => {
         const component = new TextInputBuilder()
             .setCustomId(customId)
@@ -1498,21 +1518,20 @@ async function openCustomModal(ctx, interaction, current) {
         if (Number.isFinite(value)) component.setValue(String(value).slice(0, 10));
         return new ActionRowBuilder().addComponents(component);
     };
-    await interaction.showModal(new ModalBuilder()
-        .setCustomId(modalId)
+    return new ModalBuilder()
+        .setCustomId(`tasfiyah_custom_${interaction.id}`)
         .setTitle('تصفية مخصصة')
         .addComponents(
             input('messages', 'الشات: كم رسالة وتحت؟', current?.maxMessages, 'مثال: 200 (اتركه فارغًا لتجاهله)'),
             input('voice', 'الصوت: كم ساعة وتحت؟', Number.isFinite(current?.maxVoiceMs) ? current.maxVoiceMs / 3600000 : null, 'مثال: 3 (اتركه فارغًا لتجاهله)')
-        ));
-    interaction.awaitModalSubmit({
-        time: 3 * 60 * 1000,
-        filter: (submit) => submit.customId === modalId && submit.user.id === interaction.user.id
-    }).then((submit) => {
-        if (ctx.queue.closed) return submit.reply({ content: '**انتهت جلسة التصفية.**', ephemeral: true });
-        ctx.queue.push(submit);
-        return null;
-    }).catch(() => {});
+        );
+}
+
+function readAfterModal(submit) {
+    const result = readAfterDateModal(submit.fields);
+    // تاريخ مستقبلي يعني أن نشاط الجميع صفر.
+    if (result.date && result.date.valueOf() >= Date.now()) return { error: '❌ التاريخ في المستقبل. اختر تاريخًا سابقًا.' };
+    return result;
 }
 
 function readCustomModal(submit) {
@@ -1554,13 +1573,14 @@ async function runMemberRounds(ctx, selectedRoleIds) {
                 + `${row('Role', formatRoleAge(stat.roleAge))}  •  ${row('Voice', formatShortDuration(stat.voiceTime))}  •  ${row('Chat', stat.messages)}`;
         });
         const notes = [
-            'Role : مدة امتلاك الرول  •  النشاط من بداية الشهر',
+            'Role : مدة امتلاك الرول  •  الأقل نشاطًا أولًا',
             excluded.tooNew > 0 && `لم يكملوا يومين : ${excluded.tooNew}`,
             excluded.protected > 0 && `محميون أو أعلى منك : ${excluded.protected}`,
             !ctx.membersComplete && '⚠️ تعذر تحميل كل الأعضاء، وقد تكون القائمة ناقصة'
         ].filter(Boolean).map((line) => `-# ${line}`).join('\n');
         const summary = [
             `${row('Selected', `${selected.size} / ${stats.length}`)}  •  ${row('Page', `${page + 1} / ${pageCount()}`)}`,
+            row('Period', describePeriod(ctx.period)),
             ctx.rounds > 0 && `${row('Rounds', ctx.rounds)}  •  ${row('Removed', ctx.totalRemoved)}`
         ].filter(Boolean).join('\n');
         // أزرار النوع تظهر فقط عندما يكون لها معنى.
@@ -1578,6 +1598,15 @@ async function runMemberRounds(ctx, selectedRoleIds) {
                 lines.join('\n\n'),
                 LINE,
                 `${row('Filter', describeFilters(filters))}\n${notes}`,
+                new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+                    .setCustomId('tasfiyah_members_period')
+                    .setPlaceholder(`Period : ${describePeriod(ctx.period)}`)
+                    .addOptions(Object.entries(ACTIVITY_PERIODS).map(([value, item]) => ({
+                        ...item,
+                        value,
+                        // After Date بدون تحديد مسبق حتى يمكن اختياره مرة ثانية لتغيير التاريخ.
+                        default: value !== 'after' && value === ctx.period.type
+                    })))),
                 new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
                     .setCustomId('tasfiyah_members_filters')
                     .setPlaceholder('نوع التصفية (تقدر تختار أكثر من نوع)...')
@@ -1617,6 +1646,22 @@ async function runMemberRounds(ctx, selectedRoleIds) {
         });
     };
 
+    const changePeriod = async (interaction, period) => {
+        const previous = ctx.period;
+        await interaction.deferUpdate().catch(() => {});
+        try {
+            ctx.period = period;
+            stats = await measureActivity(ctx, stats);
+            page = 0;
+            if (filters.modes.length > 0) applyFilters();
+        } catch (error) {
+            ctx.period = previous;
+            console.error('Tasfiyah period query failed:', error);
+            await interaction.followUp({ content: '**❌ تعذر قراءة النشاط لهذه الفترة، وبقيت الفترة السابقة.**', ephemeral: true }).catch(() => {});
+        }
+        await safeEditMessage(ctx.sentMessage, render());
+    };
+
     ctx.queue.clear();
     await ctx.sentMessage.edit(render());
     while (true) {
@@ -1628,11 +1673,16 @@ async function runMemberRounds(ctx, selectedRoleIds) {
         options.releaseLock.touch();
 
         if (interaction.isModalSubmit()) {
-            const result = readCustomModal(interaction);
+            const isAfter = interaction.customId.startsWith('tasfiyah_after_');
+            const result = isAfter ? readAfterModal(interaction) : readCustomModal(interaction);
             if (result.error) {
                 await interaction.reply({ content: result.error, ephemeral: true }).catch(() => {});
-                // إعادة الرسم ترجع القائمة لوضعها الفعلي بعد اختيار «مخصص» بدون قيمة صالحة.
+                // إعادة الرسم ترجع القائمة لوضعها الفعلي بدون قيمة صالحة.
                 await safeEditMessage(ctx.sentMessage, render());
+                continue;
+            }
+            if (isAfter) {
+                await changePeriod(interaction, { type: 'after', after: result.date });
                 continue;
             }
             filters.custom = result.custom;
@@ -1652,13 +1702,19 @@ async function runMemberRounds(ctx, selectedRoleIds) {
                 if (filters.modes.includes('custom') && !filters.custom) {
                     filters.modes = filters.modes.filter((mode) => mode !== 'custom');
                     applyFilters();
-                    await openCustomModal(ctx, interaction, null).catch((error) => console.warn('Tasfiyah modal failed:', error?.code || error?.message));
+                    await openModal(ctx, interaction, buildCustomModal(interaction, null));
                     continue;
                 }
                 applyFilters();
                 break;
+            case 'tasfiyah_members_period': {
+                const [type] = interaction.values;
+                if (type === 'after') await openModal(ctx, interaction, buildAfterDateModal(`tasfiyah_after_${interaction.id}`));
+                else await changePeriod(interaction, { type, after: null });
+                continue;
+            }
             case 'tasfiyah_members_custom':
-                await openCustomModal(ctx, interaction, filters.custom).catch((error) => console.warn('Tasfiyah modal failed:', error?.code || error?.message));
+                await openModal(ctx, interaction, buildCustomModal(interaction, filters.custom));
                 continue;
             case 'tasfiyah_members_match':
                 filters.match = filters.match === 'all' ? 'any' : 'all';
@@ -1761,6 +1817,7 @@ async function previewAndApply(ctx, interaction, memberIds, selectedRoleIds) {
             administratorIds.length > 0 && `${row('Administrator', administratorIds.length)}\n${mentions(administratorIds)}`,
             blockedIds.length > 0 && `${row('Protected', blockedIds.length)}\n${mentions(blockedIds)}`,
             GAP,
+            row('Period', describePeriod(ctx.period)),
             row('Responsibilities', options.adminMode ? 'تنشال معهم' : 'بدون تغيير'),
             large && '⚠️ عدد كبير من الأعضاء، راجع الاختيار جيدًا.',
             LINE,
@@ -1882,6 +1939,7 @@ async function applyRoleRemoval(ctx, { memberIds, roleIds, blockedIds, executor 
             .addFields(
                 field('Operation ID', operationId, false),
                 field('Executor', `<@${message.author.id}>`, true),
+                field('Period', describePeriod(ctx.period), true),
                 field('Members', `**${total}**`, true),
                 field('Success', `**${counts.success}**`, true),
                 field('Retried Success', `**${counts.retried}**`, true),
