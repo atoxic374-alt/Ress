@@ -1715,6 +1715,30 @@ class DatabaseManager {
         }
     }
 
+    // نشاط الشهر لعدة أعضاء باستعلام واحد لكل 400 عضو. يرمي الخطأ عمدًا بدل إرجاع أصفار،
+    // لأن التصفية تعتمد عليه ولا يصح اعتبار عطل القراءة خمولًا.
+    async getMonthlyStatsBulk(userIds, guildId) {
+        const monthStart = moment().tz('Asia/Riyadh').startOf('month').format('YYYY-MM-DD');
+        const result = new Map();
+        for (let index = 0; index < userIds.length; index += 400) {
+            const chunk = userIds.slice(index, index + 400);
+            const marks = chunk.map(() => '?').join(',');
+            const rows = await this.all(`
+                SELECT user_id AS userId, SUM(voice_time) AS voiceTime, SUM(messages) AS messages
+                FROM (
+                    SELECT user_id, voice_time, messages FROM guild_daily_activity
+                    WHERE guild_id = ? AND user_id IN (${marks}) AND date >= ?
+                    UNION ALL
+                    SELECT user_id, voice_time, messages FROM daily_activity
+                    WHERE user_id IN (${marks}) AND date >= ?
+                )
+                GROUP BY user_id
+            `, [guildId, ...chunk, monthStart, ...chunk, monthStart]);
+            for (const row of rows) result.set(row.userId, row);
+        }
+        return result;
+    }
+
     // تنظيف البيانات القديمة (حذف الجلسات التفصيلية فقط، الاحتفاظ بالإجماليات)
     async cleanupOldData(daysToKeep = 60) {
         try {
