@@ -18,6 +18,7 @@ const {
     resolveRoleAge,
     selectByFilters
 } = require('../utils/tasfiyahFilters.js');
+const { GAP, LINE, buildPanel, row, shortList } = require('../utils/tasfiyahView.js');
 
 const name = 'تصفيه';
 
@@ -36,7 +37,7 @@ const activeTasfiyahGuilds = new Map();
 const auditGrantCache = new Map();
 const memberLoads = new Map();
 
-const MEMBERS_PER_PAGE = 10;
+const MEMBERS_PER_PAGE = 8;
 const SESSION_IDLE_MS = 10 * 60 * 1000;
 const LOCK_LEASE_MS = 20 * 60 * 1000;
 const UNDO_WINDOW_MS = 10 * 60 * 1000;
@@ -136,12 +137,12 @@ function takeUndoOperation(guildId, operationId) {
     return mutateUndoOperations(guildId, (operations) => { delete operations[operationId]; }) ? operation : null;
 }
 
-function scheduleUndoExpiry(guildId, operationId, resultMessage) {
+function scheduleUndoExpiry(guildId, operationId, resultMessage, expiredPayload) {
     const timer = setTimeout(() => {
         // إذا استُخدم التراجع فقد حُذفت العملية وعُدلت الرسالة، فلا داعي لتعديلها.
         if (!readUndoOperations()[guildId]?.operations?.[operationId]) return;
         mutateUndoOperations(guildId, (operations) => { delete operations[operationId]; });
-        safeEditMessage(resultMessage, { components: [] });
+        safeEditMessage(resultMessage, expiredPayload);
     }, UNDO_WINDOW_MS);
     timer.unref?.();
 }
@@ -464,25 +465,6 @@ async function getRemovableRoleIds(guild, roleIds = [], allowedAdministratorIds 
         return Boolean(role && !role.managed && role.position < botHighestPosition
             && (!isAdministratorRole(role) || allowedAdministratorIds.includes(roleId)));
     });
-}
-
-function formatDuration(milliseconds) {
-    if (!milliseconds || milliseconds <= 0) return '0';
-
-    const totalSeconds = Math.floor(milliseconds / 1000);
-    const totalMinutes = Math.floor(totalSeconds / 60);
-    const totalHours = Math.floor(totalMinutes / 60);
-    const days = Math.floor(totalHours / 24);
-
-    const hours = totalHours % 24;
-    const minutes = totalMinutes % 60;
-
-    const parts = [];
-    if (days > 0) parts.push(`${days}d`);
-    if (hours > 0) parts.push(`${hours}h`);
-    if (minutes > 0) parts.push(`${minutes}m`);
-
-    return parts.length > 0 ? parts.join(' and ') : 'أقل من دقيقة';
 }
 
 function formatShortDuration(milliseconds) {
@@ -901,23 +883,23 @@ async function handleUndoInteraction(interaction, client) {
         return true;
     }
 
-    await interaction.update({ content: '**⏳ جاري التراجع...**', components: [] }).catch(() => {});
+    await interaction.update(buildPanel({ title: 'Undo', subtitle: '⏳ جاري إرجاع الرولات...' })).catch(() => {});
     const result = await undoRemovedRoles(interaction.guild, operation.removedRoleEntries, operation.removedMembers, client);
     const failures = [...result.failed, ...(result.responsibilityResult?.failed || [])];
-    await safeEditMessage(interaction.message, {
-        content: null,
-        components: [],
-        embeds: [colorManager.createEmbed()
-            .setTitle(failures.length === 0 ? '↩️ **تم التراجع**' : '⚠️ **تم التراجع جزئيًا**')
-            .setDescription('تمت محاولة إعادة ما أزيل في هذه الجولة فقط.')
-            .addFields(
-                field('Operation ID', operationId, false),
-                field('Members Restored', `**${result.success}**`, true),
-                field('Responsibilities Restored', `**${result.responsibilityResult?.restored || 0}**`, true),
-                field('Restore Failures', `**${failures.length}**`, true)
-            )
-            .setTimestamp()]
-    });
+    await safeEditMessage(interaction.message, buildPanel({
+        title: 'Undo',
+        subtitle: failures.length === 0 ? 'تم التراجع عن هذه الجولة.' : 'تم التراجع جزئيًا.',
+        color: failures.length === 0 ? 'success' : 'warning',
+        blocks: [
+            LINE,
+            [
+                row('Restored', result.success),
+                row('Responsibilities', result.responsibilityResult?.restored || 0),
+                row('Failed', failures.length)
+            ].join('\n'),
+            failures.length > 0 && `-# ${failures[0].reason}`
+        ]
+    }));
     const logChannel = operation.logChannelId ? interaction.guild.channels.cache.get(operation.logChannelId) : null;
     if (logChannel && failures.length > 0) {
         const lines = failures.map((item) => `${item.memberId ? `<@${item.memberId}> — ` : ''}${item.reason}`);
@@ -1035,11 +1017,11 @@ module.exports = {
                 administratorRoleIds,
                 cleanupRoleIds,
                 title: 'Admin Roles',
-                description: '**اختر رولًا أو أكثر لتحديد الأعضاء. ستتم إزالة رولاتهم الإدارية الحرفية والظاهرية.**'
-                    + (administratorRoleIds.length > 0 ? '\n**👑 رول Administrator لا يُسحب إلا إذا اخترته أنت من القائمة.**' : ''),
+                description: 'اختر رولًا أو أكثر، وتنشال كل الرولات الإدارية من الأعضاء المحددين.'
+                    + (administratorRoleIds.length > 0 ? '\n-# 👑 رولات Administrator لا تُسحب إلا إذا اخترتها.' : ''),
                 logChannelId: promoteManager.getSettings()?.logChannel || adminSettings?.settings?.requestChannel || null,
                 logTitle: 'Admin filter log',
-                resultTitle: 'Admin roles',
+                resultTitle: 'Admin Members',
                 dmDetailsText: 'تمت تصفيتك وإزالة رولاتك الإدارية.',
                 dryRun: isDryRun,
                 refreshMembers
@@ -1065,10 +1047,10 @@ module.exports = {
             administratorRoleIds: [],
             cleanupRoleIds: [],
             title: 'Active Roles',
-            description: '**اختر الرولات التفاعلية التي تريد تصفيتها**',
+            description: 'اختر الرولات التفاعلية التي تريد تصفيتها.',
             logChannelId: settings.settings.requestChannel || null,
             logTitle: 'Active log',
-            resultTitle: 'Active roles',
+            resultTitle: 'Active Members',
             dmDetailsText: 'تم تصفيتك وإزالة رولك التفاعلي.',
             dryRun: isDryRun,
             refreshMembers
@@ -1276,8 +1258,12 @@ async function respondWithUpdate(ctx, interaction, payload) {
     }
 }
 
-function closeSession(ctx, text) {
-    return safeEditMessage(ctx.sentMessage, { content: `**${text}**`, embeds: [], components: [] });
+function closeSession(ctx, text, color) {
+    return safeEditMessage(ctx.sentMessage, notice(text, color));
+}
+
+function notice(text, color) {
+    return buildPanel({ title: 'Tasfiyah', subtitle: text, color });
 }
 
 function makeButton(customId, label, style, extra = {}) {
@@ -1289,18 +1275,12 @@ function makeButton(customId, label, style, extra = {}) {
 
 const EMOJI_PREV = '<:emoji_13:1429263136136888501>';
 const EMOJI_NEXT = '<:emoji_14:1429263186539974708>';
-const EMOJI_DONE = '<:emoji_7:1465221394966253768>';
-const EMOJI_CANCEL = '<:emoji_7:1465221361839505622>';
 
 // الجلسة الكاملة: اختيار الرولات ← قائمة الأعضاء ← معاينة ← تنفيذ ← رجوع للقائمة لجولة جديدة.
 async function runTasfiyahSession(message, client, options) {
     const ctx = { message, client, guild: message.guild, options, sentMessage: null, queue: null, rounds: 0, totalRemoved: 0 };
     try {
-        ctx.sentMessage = await message.channel.send({
-            embeds: [colorManager.createEmbed()
-                .setTitle('⏳ **تجهيز التصفية**')
-                .setDescription('**جاري تحميل الأعضاء والرولات، الرجاء الانتظار...**')]
-        });
+        ctx.sentMessage = await message.channel.send(notice('⏳ جاري تحميل الأعضاء والرولات...'));
         ctx.membersComplete = await ensureMembersLoaded(message.guild, options.refreshMembers);
         ctx.queue = createInteractionQueue(ctx.sentMessage, message.author.id);
 
@@ -1312,7 +1292,7 @@ async function runTasfiyahSession(message, client, options) {
         }
     } catch (error) {
         console.error('Tasfiyah session error:', error);
-        if (ctx.sentMessage) await closeSession(ctx, '❌ توقفت التصفية بسبب خطأ غير متوقع. يمكنك المحاولة مرة أخرى.');
+        if (ctx.sentMessage) await closeSession(ctx, 'توقفت التصفية بسبب خطأ غير متوقع. يمكنك المحاولة مرة أخرى.', 'danger');
         else await message.reply('**❌ تعذر بدء التصفية.**').catch(() => {});
     } finally {
         // التحرير هنا مضمون مهما حدث، حتى لا يعلق السيرفر على «توجد تصفية قيد التنفيذ».
@@ -1325,7 +1305,7 @@ async function pickRoles(ctx) {
     const { guild, options } = ctx;
     const roleIds = await getRemovableRoleIds(guild, options.roleIds, options.administratorRoleIds);
     if (roleIds.length === 0) {
-        await closeSession(ctx, '❌ لا توجد رولات قابلة للإزالة من رتبة البوت.');
+        await closeSession(ctx, 'لا توجد رولات قابلة للإزالة من رتبة البوت.', 'danger');
         return null;
     }
 
@@ -1342,37 +1322,36 @@ async function pickRoles(ctx) {
             return {
                 label: `${administrator ? '👑 ' : ''}${role?.name || roleId}`.slice(0, 100),
                 value: roleId,
-                description: `${administrator ? 'Administrator | ' : ''}Members : ${counts.get(roleId) || 0}`.slice(0, 100),
+                description: `${administrator ? 'Administrator  •  ' : ''}Members : ${counts.get(roleId) || 0}`.slice(0, 100),
                 default: selected.has(roleId)
             };
         });
-        const embed = colorManager.createEmbed()
-            .setTitle(options.title)
-            .setDescription(options.description)
-            .setThumbnail(guild.iconURL({ dynamic: true }))
-            .addFields(
-                field('Selected Roles', selected.size > 0 ? [...selected].map((id) => `<@&${id}>`).join('، ') : 'لا يوجد', false),
-                field('Page', `**${page + 1} / ${pages.length}**`, true)
-            )
-            .setTimestamp();
-        return {
-            content: null,
-            embeds: [embed],
-            components: [
+        return buildPanel({
+            title: options.title,
+            subtitle: options.description,
+            thumbnail: guild.iconURL({ size: 128 }),
+            blocks: [
+                LINE,
+                row('Selected', shortList([...selected].map((id) => `<@&${id}>`))),
+                pages.length > 1 && row('Page', `${page + 1} / ${pages.length}`),
+                GAP,
                 new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
                     .setCustomId('tasfiyah_roles_select')
                     .setPlaceholder('اختر الرولات...')
                     .setMinValues(0)
                     .setMaxValues(roleOptions.length)
                     .addOptions(roleOptions)),
-                new ActionRowBuilder().addComponents(
-                    makeButton('tasfiyah_roles_prev', null, ButtonStyle.Secondary, { emoji: EMOJI_PREV, disabled: page === 0 }),
-                    makeButton('tasfiyah_roles_next', null, ButtonStyle.Secondary, { emoji: EMOJI_NEXT, disabled: page >= pages.length - 1 }),
-                    makeButton('tasfiyah_roles_confirm', 'Done', ButtonStyle.Primary, { emoji: EMOJI_DONE }),
-                    makeButton('tasfiyah_roles_cancel', 'Cancel', ButtonStyle.Danger, { emoji: EMOJI_CANCEL })
-                )
+                LINE,
+                new ActionRowBuilder().addComponents([
+                    ...(pages.length > 1 ? [
+                        makeButton('tasfiyah_roles_prev', null, ButtonStyle.Secondary, { emoji: EMOJI_PREV, disabled: page === 0 }),
+                        makeButton('tasfiyah_roles_next', null, ButtonStyle.Secondary, { emoji: EMOJI_NEXT, disabled: page >= pages.length - 1 })
+                    ] : []),
+                    makeButton('tasfiyah_roles_confirm', 'التالي', ButtonStyle.Primary, { disabled: selected.size === 0 }),
+                    makeButton('tasfiyah_roles_cancel', ctx.rounds > 0 ? 'إنهاء' : 'إلغاء', ButtonStyle.Danger)
+                ])
             ]
-        };
+        });
     };
 
     ctx.queue.clear();
@@ -1399,7 +1378,7 @@ async function pickRoles(ctx) {
                     await interaction.reply({ content: '**❌ يجب اختيار رول واحد على الأقل.**', ephemeral: true }).catch(() => {});
                     continue;
                 }
-                await respondWithUpdate(ctx, interaction, { content: '**⏳ جاري جمع بيانات التفاعل...**', embeds: [], components: [] });
+                await respondWithUpdate(ctx, interaction, notice('⏳ جاري جمع بيانات التفاعل...'));
                 return [...selected];
             default: break;
         }
@@ -1408,16 +1387,19 @@ async function pickRoles(ctx) {
 }
 
 function sessionEndPayload(ctx) {
-    const content = ctx.rounds > 0
-        ? `**✅ انتهت الجلسة: ${ctx.rounds} جولة، وتمت تصفية ${ctx.totalRemoved} عضو.**`
-        : '**تم إلغاء العملية.**';
-    return { content, embeds: [], components: [] };
+    if (ctx.rounds === 0) return notice('تم إلغاء العملية.');
+    return buildPanel({
+        title: 'Finished',
+        subtitle: 'انتهت جلسة التصفية.',
+        color: 'success',
+        blocks: [LINE, `${row('Rounds', ctx.rounds)}\n${row('Removed', ctx.totalRemoved)}`]
+    });
 }
 
 async function loadMemberStats(ctx, selectedRoleIds) {
     const { guild, message, client } = ctx;
     const dbManager = getDatabase();
-    if (!dbManager?.isInitialized) return { error: '❌ قاعدة البيانات غير متاحة.' };
+    if (!dbManager?.isInitialized) return { error: 'قاعدة البيانات غير متاحة.' };
 
     let history = {};
     try {
@@ -1432,7 +1414,7 @@ async function loadMemberStats(ctx, selectedRoleIds) {
     const roleSet = new Set(selectedRoleIds);
     const holders = [...guild.members.cache.values()]
         .filter((member) => !member.user?.bot && member.roles.cache.some((role) => roleSet.has(role.id)));
-    if (holders.length === 0) return { error: '❌ لا يوجد أعضاء بهذه الرولات.' };
+    if (holders.length === 0) return { error: 'لا يوجد أعضاء بهذه الرولات.' };
 
     const now = Date.now();
     const audit = await getAuditGrants(guild);
@@ -1464,7 +1446,7 @@ async function loadMemberStats(ctx, selectedRoleIds) {
         activity = await dbManager.getMonthlyStatsBulk(eligible.map((item) => item.member.id), guild.id);
     } catch (error) {
         console.error('Tasfiyah stats query failed:', error);
-        return { error: '❌ تعذر قراءة نشاط الأعضاء، فتم إيقاف التصفية حتى لا تُحسب النشاطات صفرًا.' };
+        return { error: 'تعذر قراءة نشاط الأعضاء، فتم إيقاف التصفية حتى لا تُحسب النشاطات صفرًا.' };
     }
 
     const monthStart = getActivityPeriodStart('monthly', now);
@@ -1488,20 +1470,18 @@ async function loadMemberStats(ctx, selectedRoleIds) {
 
 function formatRoleAge(roleAge) {
     if (roleAge.known) return formatShortDuration(roleAge.age);
-    return roleAge.age >= MIN_ROLE_AGE_MS ? `أكثر من ${formatShortDuration(roleAge.age)}` : 'غير معروفة';
+    return roleAge.age >= MIN_ROLE_AGE_MS ? `+${formatShortDuration(roleAge.age)}` : 'غير معروفة';
 }
 
 function describeFilters(filters) {
     if (filters.modes.length === 0) return 'تحديد يدوي';
-    const names = filters.modes.map((mode) => {
+    return filters.modes.map((mode) => {
         if (mode !== 'custom') return FILTER_MODES[mode].label;
         const parts = [];
-        if (Number.isFinite(filters.custom.maxMessages)) parts.push(`${filters.custom.maxMessages} رسالة وتحت`);
+        if (Number.isFinite(filters.custom.maxMessages)) parts.push(`${filters.custom.maxMessages} شات وتحت`);
         if (Number.isFinite(filters.custom.maxVoiceMs)) parts.push(`${filters.custom.maxVoiceMs / 3600000} ساعة صوت وتحت`);
-        return `مخصص: ${parts.join(' و ')}`;
-    });
-    if (names.length === 1) return names[0];
-    return `${names.join(' + ')}\n(${filters.match === 'all' ? 'يجب أن تنطبق كل الأنواع' : 'يكفي أن ينطبق أي نوع'})`;
+        return `مخصص (${parts.join(' و ')})`;
+    }).join('  +  ');
 }
 
 // يعرض نافذة الحدود المخصصة، وتدخل نتيجتها في طابور الجلسة حتى لا تتجمد القائمة لو أُغلقت النافذة.
@@ -1554,7 +1534,7 @@ async function runMemberRounds(ctx, selectedRoleIds) {
     let stats = loaded.stats || [];
     if (loaded.error || stats.length === 0) {
         const reason = loaded.error
-            || `❌ لا يوجد أعضاء قابلون للتصفية (${loaded.excluded.tooNew} لم يكملوا يومين، ${loaded.excluded.protected} محميون).`;
+            || `لا يوجد أعضاء قابلون للتصفية (${loaded.excluded.tooNew} لم يكملوا يومين، ${loaded.excluded.protected} محميون).`;
         return askBackToRoles(ctx, reason);
     }
 
@@ -1568,48 +1548,36 @@ async function runMemberRounds(ctx, selectedRoleIds) {
 
     const render = () => {
         const items = pageItems();
-        const lines = items.map((stat, index) => `**#${page * MEMBERS_PER_PAGE + index + 1}** ${selected.has(stat.member.id) ? '☑️' : '▫️'} <@${stat.member.id}> **[\`⏳ ${formatRoleAge(stat.roleAge)}\`]**\n`
-            + `**Roles :** ${stat.roleNames.slice(0, 80) || 'N/A'}\n`
-            + `**<:emoji_85:1442986413510627530> :** ${formatDuration(stat.voiceTime)} | **<:emoji_85:1442986444712054954> :** **${stat.messages}**`);
-        const names = stats.filter((stat) => selected.has(stat.member.id)).map((stat) => `<@${stat.member.id}>`);
-        const embed = colorManager.createEmbed()
-            .setTitle(options.resultTitle)
-            .setDescription(lines.join('\n\n'))
-            .setThumbnail(guild.iconURL({ dynamic: true }))
-            .addFields(
-                field('Selected Members', `**${selected.size} / ${stats.length}**`, true),
-                field('Page', `**${page + 1} / ${pageCount()}**`, true),
-                field('Period', '**من بداية الشهر الحالي**', true),
-                field('Current Selection', names.length > 0
-                    ? `${names.slice(0, 20).join('، ')}${names.length > 20 ? ` … و${names.length - 20} آخرين` : ''}`
-                    : '**لا يوجد**', false),
-                field('Selection Mode', `**${describeFilters(filters)}**`, false),
-                field('Excluded', `لم يكملوا يومين في الرول: **${excluded.tooNew}** | محميون أو أعلى منك: **${excluded.protected}**`, false)
-            )
-            .setFooter({ text: '⏳ = مدة امتلاك الرول. التحديد التلقائي يشمل كل الصفحات.' })
-            .setTimestamp();
-        if (!ctx.membersComplete) {
-            embed.addFields(field('⚠️ تنبيه', 'تعذر تحميل كل أعضاء السيرفر، وقد تكون القائمة ناقصة.', false));
-        }
-        if (ctx.rounds > 0) {
-            embed.addFields(field('الجولات', `تمت **${ctx.rounds}** جولة، وتصفية **${ctx.totalRemoved}** عضو. يمكنك المتابعة أو الإنهاء.`, false));
-        }
+        const lines = items.map((stat, index) => {
+            const { member } = stat;
+            return `${selected.has(member.id) ? '☑️' : '▫️'} **${page * MEMBERS_PER_PAGE + index + 1}.** <@${member.id}>\n`
+                + `${row('Role', formatRoleAge(stat.roleAge))}  •  ${row('Voice', formatShortDuration(stat.voiceTime))}  •  ${row('Chat', stat.messages)}`;
+        });
+        const notes = [
+            'Role : مدة امتلاك الرول  •  النشاط من بداية الشهر',
+            excluded.tooNew > 0 && `لم يكملوا يومين : ${excluded.tooNew}`,
+            excluded.protected > 0 && `محميون أو أعلى منك : ${excluded.protected}`,
+            !ctx.membersComplete && '⚠️ تعذر تحميل كل الأعضاء، وقد تكون القائمة ناقصة'
+        ].filter(Boolean).map((line) => `-# ${line}`).join('\n');
+        const summary = [
+            `${row('Selected', `${selected.size} / ${stats.length}`)}  •  ${row('Page', `${page + 1} / ${pageCount()}`)}`,
+            ctx.rounds > 0 && `${row('Rounds', ctx.rounds)}  •  ${row('Removed', ctx.totalRemoved)}`
+        ].filter(Boolean).join('\n');
+        // أزرار النوع تظهر فقط عندما يكون لها معنى.
+        const filterButtons = [
+            filters.modes.includes('custom') && makeButton('tasfiyah_members_custom', 'تعديل المخصص', ButtonStyle.Secondary),
+            filters.modes.length > 1 && makeButton('tasfiyah_members_match', filters.match === 'all' ? 'المطابقة : كل الأنواع' : 'المطابقة : أي نوع', ButtonStyle.Secondary)
+        ].filter(Boolean);
 
-        return {
-            content: null,
-            embeds: [embed],
-            components: [
-                new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
-                    .setCustomId('tasfiyah_members_select')
-                    .setPlaceholder('اختر الأعضاء من هذه الصفحة...')
-                    .setMinValues(0)
-                    .setMaxValues(items.length)
-                    .addOptions(items.map((stat) => ({
-                        label: stat.member.displayName.slice(0, 100) || stat.member.id,
-                        value: stat.member.id,
-                        description: `${formatRoleAge(stat.roleAge)} | Voice : ${formatShortDuration(stat.voiceTime)} | Chat : ${stat.messages} | ${stat.roleNames}`.slice(0, 100),
-                        default: selected.has(stat.member.id)
-                    })))),
+        return buildPanel({
+            title: options.resultTitle,
+            subtitle: summary,
+            thumbnail: guild.iconURL({ size: 128 }),
+            blocks: [
+                LINE,
+                lines.join('\n\n'),
+                LINE,
+                `${row('Filter', describeFilters(filters))}\n${notes}`,
                 new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
                     .setCustomId('tasfiyah_members_filters')
                     .setPlaceholder('نوع التصفية (تقدر تختار أكثر من نوع)...')
@@ -1620,22 +1588,33 @@ async function runMemberRounds(ctx, selectedRoleIds) {
                         value,
                         default: filters.modes.includes(value)
                     })))),
-                new ActionRowBuilder().addComponents(
-                    makeButton('tasfiyah_members_page_all', 'تحديد الصفحة', ButtonStyle.Secondary),
-                    makeButton('tasfiyah_members_all', 'تحديد الكل', ButtonStyle.Secondary),
-                    makeButton('tasfiyah_members_clear', 'إزالة الكل', ButtonStyle.Secondary),
-                    makeButton('tasfiyah_members_custom', 'تعديل المخصص', ButtonStyle.Secondary),
-                    makeButton('tasfiyah_members_match', filters.match === 'all' ? 'المطابقة: كل الأنواع' : 'المطابقة: أي نوع', ButtonStyle.Secondary)
-                ),
+                filterButtons.length > 0 && new ActionRowBuilder().addComponents(filterButtons),
+                new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+                    .setCustomId('tasfiyah_members_select')
+                    .setPlaceholder('تحديد يدوي من هذه الصفحة...')
+                    .setMinValues(0)
+                    .setMaxValues(items.length)
+                    .addOptions(items.map((stat) => ({
+                        label: stat.member.displayName.slice(0, 100) || stat.member.id,
+                        value: stat.member.id,
+                        description: `Voice : ${formatShortDuration(stat.voiceTime)}  •  Chat : ${stat.messages}  •  ${stat.roleNames}`.slice(0, 100),
+                        default: selected.has(stat.member.id)
+                    })))),
+                GAP,
                 new ActionRowBuilder().addComponents(
                     makeButton('tasfiyah_members_prev', null, ButtonStyle.Secondary, { emoji: EMOJI_PREV, disabled: page === 0 }),
                     makeButton('tasfiyah_members_next', null, ButtonStyle.Secondary, { emoji: EMOJI_NEXT, disabled: page >= pageCount() - 1 }),
-                    makeButton('tasfiyah_members_apply', 'Confirm', ButtonStyle.Success, { emoji: EMOJI_DONE }),
-                    makeButton('tasfiyah_members_roles', 'تغيير الرولات', ButtonStyle.Primary),
-                    makeButton('tasfiyah_members_cancel', ctx.rounds > 0 ? 'إنهاء' : 'Cancel', ButtonStyle.Danger, { emoji: EMOJI_CANCEL })
+                    makeButton('tasfiyah_members_all', 'تحديد الكل', ButtonStyle.Secondary),
+                    makeButton('tasfiyah_members_clear', 'مسح', ButtonStyle.Secondary, { disabled: selected.size === 0 && filters.modes.length === 0 })
+                ),
+                LINE,
+                new ActionRowBuilder().addComponents(
+                    makeButton('tasfiyah_members_apply', 'متابعة', ButtonStyle.Success, { disabled: selected.size === 0 }),
+                    makeButton('tasfiyah_members_roles', 'الرولات', ButtonStyle.Primary),
+                    makeButton('tasfiyah_members_cancel', ctx.rounds > 0 ? 'إنهاء' : 'إلغاء', ButtonStyle.Danger)
                 )
             ]
-        };
+        });
     };
 
     ctx.queue.clear();
@@ -1685,7 +1664,6 @@ async function runMemberRounds(ctx, selectedRoleIds) {
                 filters.match = filters.match === 'all' ? 'any' : 'all';
                 if (filters.modes.length > 0) applyFilters();
                 break;
-            case 'tasfiyah_members_page_all': pageItems().forEach((stat) => selected.add(stat.member.id)); break;
             case 'tasfiyah_members_all': selected = new Set(stats.map((stat) => stat.member.id)); break;
             case 'tasfiyah_members_clear':
                 selected = new Set();
@@ -1697,7 +1675,7 @@ async function runMemberRounds(ctx, selectedRoleIds) {
                 await respondWithUpdate(ctx, interaction, sessionEndPayload(ctx));
                 return 'end';
             case 'tasfiyah_members_roles':
-                await respondWithUpdate(ctx, interaction, { content: '**⏳ جاري تحميل الرولات...**', embeds: [], components: [] });
+                await respondWithUpdate(ctx, interaction, notice('⏳ جاري تحميل الرولات...'));
                 return 'roles';
             case 'tasfiyah_members_apply': {
                 if (selected.size === 0) {
@@ -1715,7 +1693,7 @@ async function runMemberRounds(ctx, selectedRoleIds) {
                     selected = new Set();
                     filters.modes = [];
                     page = 0;
-                    if (stats.length === 0) return askBackToRoles(ctx, '✅ اكتملت التصفية ولم يبق أعضاء في هذه القائمة.');
+                    if (stats.length === 0) return askBackToRoles(ctx, 'اكتملت التصفية ولم يبق أعضاء في هذه القائمة.');
                 }
                 ctx.queue.clear();
                 await ctx.sentMessage.edit(render());
@@ -1728,26 +1706,27 @@ async function runMemberRounds(ctx, selectedRoleIds) {
 }
 
 async function askBackToRoles(ctx, text) {
+    const { options } = ctx;
     ctx.queue.clear();
-    await ctx.sentMessage.edit({
-        content: `**${text}**`,
-        embeds: [],
-        components: [new ActionRowBuilder().addComponents(
-            makeButton('tasfiyah_members_roles', 'اختيار رولات أخرى', ButtonStyle.Primary),
+    await ctx.sentMessage.edit(buildPanel({
+        title: options.resultTitle,
+        subtitle: text,
+        blocks: [LINE, new ActionRowBuilder().addComponents(
+            makeButton('tasfiyah_members_roles', 'رولات أخرى', ButtonStyle.Primary),
             makeButton('tasfiyah_members_cancel', 'إنهاء', ButtonStyle.Danger)
         )]
-    });
+    }));
     let interaction = await ctx.queue.next(SESSION_IDLE_MS);
     while (interaction?.isModalSubmit()) {
         await interaction.deferUpdate().catch(() => {});
         interaction = await ctx.queue.next(SESSION_IDLE_MS);
     }
     if (interaction?.customId === 'tasfiyah_members_roles') {
-        await respondWithUpdate(ctx, interaction, { content: '**⏳ جاري تحميل الرولات...**', embeds: [], components: [] });
+        await respondWithUpdate(ctx, interaction, notice('⏳ جاري تحميل الرولات...'));
         return 'roles';
     }
     if (interaction) await respondWithUpdate(ctx, interaction, sessionEndPayload(ctx));
-    else await safeEditMessage(ctx.sentMessage, { components: [] });
+    else await safeEditMessage(ctx.sentMessage, sessionEndPayload(ctx));
     return 'end';
 }
 
@@ -1764,35 +1743,30 @@ async function previewAndApply(ctx, interaction, memberIds, selectedRoleIds) {
     const administratorIds = roleIds.filter((roleId) => isAdministratorRole(guild.roles.cache.get(roleId)));
     const large = memberIds.length >= 50;
 
-    const embed = colorManager.createEmbed()
-        .setTitle(options.dryRun ? 'Tasfiyah Dry Run' : 'Tasfiyah Preview')
-        .setDescription(options.dryRun
-            ? 'وضع المعاينة فقط: لن يتم تعديل أي عضو.'
-            : 'هذه معاينة نهائية للعملية. راجع البيانات ثم اختر Confirm أو رجوع.')
-        .addFields(
-            field('Members', `**${memberIds.length}**`, true),
-            field('Operation', options.adminMode ? 'Administrative cleanup' : 'Interactive cleanup', true),
-            field('Responsibilities', options.adminMode ? 'Will be removed after successful cleanup' : 'No changes', true),
-            field('Member Preview', `${memberIds.slice(0, 10).map((id) => `<@${id}>`).join('، ')}${memberIds.length > 10 ? ` … و${memberIds.length - 10} more` : ''}`, false),
-            field('Roles', roleIds.length > 0 ? formatRoleMentions(roleIds, guild) : '**None**', false),
-            field('Protected Roles', blockedIds.length > 0 ? formatRoleMentions(blockedIds, guild) : '**None**', false)
-        )
-        .setTimestamp();
-    if (administratorIds.length > 0) {
-        embed.addFields(field('👑 Administrator', `سيتم سحب رولات Administrator: ${formatRoleMentions(administratorIds, guild)}`, false));
-    }
-    if (large) embed.addFields(field('Warning', '**عملية كبيرة:** سيتم تعديل عدد كبير من الأعضاء، راجع الاختيار بعناية.', false));
-
-    const buttons = [makeButton('tasfiyah_preview_back', 'رجوع', ButtonStyle.Secondary)];
-    if (!options.dryRun && roleIds.length > 0) {
-        buttons.unshift(makeButton('tasfiyah_preview_confirm', large ? 'Confirm large operation' : 'Confirm', ButtonStyle.Success));
-    }
-    buttons.push(makeButton('tasfiyah_preview_cancel', 'Cancel', ButtonStyle.Danger));
-    await respondWithUpdate(ctx, interaction, {
-        content: null,
-        embeds: [embed],
-        components: [new ActionRowBuilder().addComponents(buttons)]
-    });
+    const mentions = (ids) => shortList(ids.map((id) => `<@&${id}>`), 8);
+    const buttons = [
+        !options.dryRun && roleIds.length > 0 && makeButton('tasfiyah_preview_confirm', `تأكيد (${memberIds.length})`, ButtonStyle.Success),
+        makeButton('tasfiyah_preview_back', 'رجوع', ButtonStyle.Secondary),
+        makeButton('tasfiyah_preview_cancel', 'إلغاء', ButtonStyle.Danger)
+    ].filter(Boolean);
+    await respondWithUpdate(ctx, interaction, buildPanel({
+        title: options.dryRun ? 'Preview' : 'Confirm',
+        subtitle: options.dryRun ? 'معاينة فقط، لن يتم تعديل أي عضو.' : 'راجع البيانات قبل التأكيد.',
+        color: 'danger',
+        blocks: [
+            LINE,
+            `${row('Members', memberIds.length)}\n${shortList(memberIds.map((id) => `<@${id}>`))}`,
+            GAP,
+            `${row('Roles', roleIds.length)}\n${mentions(roleIds)}`,
+            administratorIds.length > 0 && `${row('Administrator', administratorIds.length)}\n${mentions(administratorIds)}`,
+            blockedIds.length > 0 && `${row('Protected', blockedIds.length)}\n${mentions(blockedIds)}`,
+            GAP,
+            row('Responsibilities', options.adminMode ? 'تنشال معهم' : 'بدون تغيير'),
+            large && '⚠️ عدد كبير من الأعضاء، راجع الاختيار جيدًا.',
+            LINE,
+            new ActionRowBuilder().addComponents(buttons)
+        ]
+    }));
 
     let answer;
     while (true) {
@@ -1819,7 +1793,7 @@ async function previewAndApply(ctx, interaction, memberIds, selectedRoleIds) {
         ? canUseAdminFilter(executor, loadAdminApplicationSettings())
         : hasPermission(executor, loadSettings()));
     if (!allowed || (administratorIds.length > 0 && !isBotOwner(executor.id))) {
-        await closeSession(ctx, '❌ لم تعد تملك صلاحية تنفيذ هذه التصفية.');
+        await closeSession(ctx, 'لم تعد تملك صلاحية تنفيذ هذه التصفية.', 'danger');
         return { ended: true };
     }
     return { results: await applyRoleRemoval(ctx, { memberIds, roleIds, blockedIds, executor }) };
@@ -1844,19 +1818,20 @@ async function applyRoleRemoval(ctx, { memberIds, roleIds, blockedIds, executor 
         if (!force && now - lastUpdate < 2000) return;
         lastUpdate = now;
         const eta = processed > 0 ? formatEta(((now - startedAt) / processed) * (total - processed)) : 'يتم الحساب...';
-        await safeEditMessage(sentMessage, {
-            content: null,
-            components: [],
-            embeds: [colorManager.createEmbed()
-                .setTitle('🧹 **تنفيذ التصفية**')
-                .setDescription(
-                    `**Processed :** ${processed} / ${total} (${formatPercent(processed, total)})\n${buildProgressBar(processed, total, 14)}\n`
-                    + `**Success :** ${counts.success} | **Failures :** ${counts.failed} | **Departed :** ${counts.departed} | **Skipped :** ${counts.skipped}\n`
-                    + `**ETA :** ${eta}`
-                )
-                .setThumbnail(thumbnail)
-                .setTimestamp()]
-        });
+        await safeEditMessage(sentMessage, buildPanel({
+            title: 'Processing',
+            subtitle: `${buildProgressBar(processed, total, 12)}  ${formatPercent(processed, total)}`,
+            blocks: [
+                LINE,
+                [
+                    row('Done', `${processed} / ${total}`),
+                    row('Success', counts.success),
+                    row('Failed', counts.failed),
+                    row('Skipped', counts.skipped + counts.departed),
+                    row('Time Left', eta)
+                ].join('\n')
+            ]
+        }));
     };
 
     const processMember = async (memberId) => {
@@ -1928,16 +1903,29 @@ async function applyRoleRemoval(ctx, { memberIds, roleIds, blockedIds, executor 
         removedRoleEntries: succeeded.map(({ memberId, roleIds: removed }) => ({ memberId, roleIds: removed })),
         removedMembers: removedResponsibilities
     });
-    const resultMessage = await message.channel.send({
-        embeds: [buildSummary('✅ Done')],
-        components: canUndo ? [new ActionRowBuilder().addComponents(
-            makeButton(`tasfiyah_undo_${operationId}`, 'تراجع عن هذه الجولة', ButtonStyle.Danger)
-        )] : []
-    }).catch((error) => {
+    const buildResult = (withUndo) => buildPanel({
+        title: 'Done',
+        subtitle: 'اكتملت الجولة.',
+        color: counts.failed > 0 ? 'warning' : 'success',
+        blocks: [
+            LINE,
+            [
+                row('Success', counts.success),
+                row('Failed', counts.failed),
+                row('Skipped', counts.skipped + counts.departed),
+                removedResponsibilityCount > 0 && row('Responsibilities', removedResponsibilityCount)
+            ].filter(Boolean).join('\n'),
+            withUndo && LINE,
+            withUndo && new ActionRowBuilder().addComponents(
+                makeButton(`tasfiyah_undo_${operationId}`, 'تراجع', ButtonStyle.Danger)
+            )
+        ]
+    });
+    const resultMessage = await message.channel.send(buildResult(canUndo)).catch((error) => {
         console.error('Tasfiyah result message failed:', error?.code || error?.message);
         return null;
     });
-    if (canUndo) scheduleUndoExpiry(guild.id, operationId, resultMessage);
+    if (canUndo) scheduleUndoExpiry(guild.id, operationId, resultMessage, buildResult(false));
 
     // الخاص والسجل في الخلفية حتى ترجع القائمة فورًا للجولة التالية.
     void finishInBackground(ctx, { succeeded, results, buildSummary, thumbnail })
@@ -1951,7 +1939,7 @@ async function finishInBackground(ctx, { succeeded, results, buildSummary, thumb
     if (loadTasfiyahConfig().sendDm && succeeded.length > 0) {
         dm = { sent: 0, failed: 0 };
         const embed = colorManager.createEmbed()
-            .setTitle(options.resultTitle)
+            .setTitle(options.title)
             .addFields({ name: 'Details', value: options.dmDetailsText, inline: false })
             .setTimestamp();
         // إرسال خاص جماعي سريع قد يعرّض البوت للتقييد، لذلك التزامن منخفض.

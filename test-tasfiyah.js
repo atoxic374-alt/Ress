@@ -11,7 +11,7 @@ fs.mkdirSync(path.join(root, 'data'));
 const file = (name) => path.join(root, 'data', name);
 const save = (name, data) => fs.writeFileSync(file(name), JSON.stringify(data));
 
-const { Collection, PermissionsBitField, PermissionFlagsBits } = require('discord.js');
+const { Collection, ComponentType, MessageFlags, PermissionsBitField, PermissionFlagsBits } = require('discord.js');
 const { parseLimit, resolveRoleAge, resolveOldestRoleAge, selectByFilters } = require('./utils/tasfiyahFilters');
 
 const HOUR = 3600000;
@@ -51,21 +51,31 @@ function testRoleAge() {
 }
 
 let interactionCounter = 0;
-const toJSON = (payload) => ({
-    content: payload.content,
-    embeds: payload.embeds?.map((embed) => embed.toJSON()),
-    components: payload.components?.map((row) => row.toJSON())
-});
+// يطابق حدود ديسكورد لرسائل Components V2.
+function toJSON(payload) {
+    assert.equal(payload.flags, MessageFlags.IsComponentsV2);
+    assert.ok(!('content' in payload) && !('embeds' in payload), 'V2 لا يقبل content أو embeds');
+    const components = payload.components.map((component) => component.toJSON());
+    let count = 0;
+    const texts = [];
+    (function walk(nodes) {
+        for (const node of nodes) {
+            count += 1;
+            if (node.type === ComponentType.TextDisplay) texts.push(node.content);
+            if (node.components) walk(node.components);
+            if (node.accessory) walk([node.accessory]);
+        }
+    })(components);
+    assert.ok(count <= 40, `عدد العناصر ${count}`);
+    assert.ok(texts.join('').length <= 4000, 'طول النص');
+    return { components, text: texts.join('\n') };
+}
 
 class FakeMessage {
     constructor(payload) { this.id = `m${++interactionCounter}`; this.view = toJSON(payload); this.emitter = new EventEmitter(); this.waiters = []; }
     async edit(payload) {
-        const next = toJSON(payload);
-        for (const embed of next.embeds || []) {
-            const size = JSON.stringify([embed.title, embed.description, embed.fields]).length;
-            assert.ok(size < 6000, `حجم الإمبد ${size}`);
-        }
-        this.view = { ...this.view, ...Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined)) };
+        this.view = toJSON(payload);
+        if (this.show) console.log(`${this.view.text}\n=====`);
         this.waiters = this.waiters.filter((waiter) => !waiter());
     }
     createMessageComponentCollector() {
@@ -101,7 +111,11 @@ class FakeMessage {
         this.collector.emit('collect', interaction);
         return interaction;
     }
-    field(name) { return this.view.embeds?.[0]?.fields?.find((item) => item.name === `**${name}**`)?.value; }
+    options(customId) {
+        const row = this.view.components[0].components.find((item) => item.components?.[0].custom_id === customId);
+        return row.components[0].options.map((option) => option.value);
+    }
+    field(name) { return this.view.text.match(new RegExp(`\\*\\*${name} :\\*\\* ([^\\n•]*)`))?.[1].trim(); }
 }
 
 function buildGuild(client) {
@@ -194,7 +208,7 @@ async function testCommand() {
         const replies = [];
         const channel = {
             id: 'channel', permissionsFor: () => new PermissionsBitField(PermissionsBitField.All),
-            send: async (payload) => { const message = new FakeMessage(typeof payload === 'string' ? { content: payload } : payload); message.owner = userId; sent.push(message); return message; }
+            send: async (payload) => { const message = new FakeMessage(payload); message.owner = userId; sent.push(message); return message; }
         };
         const message = { guild, channel, author: { id: userId }, member: guild.everyone.get(userId), reply: async (payload) => { replies.push(payload.content || payload); } };
         const done = command.execute(message, args, { client });
@@ -205,15 +219,15 @@ async function testCommand() {
     // 1) مالك البوت يرى Administrator، والرول الأعلى من البوت مخفي.
     const run = await start(OWNER, ['admin']);
     await run.view.until(() => run.view.has('tasfiyah_roles_select'), 'قائمة الرولات');
-    const roleValues = run.view.view.components[0].components[0].options.map((option) => option.value);
+    const roleValues = run.view.options('tasfiyah_roles_select');
     assert.deepEqual(roleValues.sort(), ['r-adm', 'r-s']);
     run.view.press('tasfiyah_roles_select', { values: ['r-s'] });
     run.view.press('tasfiyah_roles_confirm');
     await run.view.until(() => run.view.has('tasfiyah_members_filters'), 'قائمة الأعضاء');
 
     // 24 مؤهلًا: من أخذ الرول أمس مستبعد، ومن رتبته أعلى من مالك البوت مشمول.
-    assert.equal(run.view.field('Selected Members'), '**0 / 24**');
-    assert.match(run.view.field('Excluded'), /يومين في الرول: \*\*1\*\*/);
+    assert.equal(run.view.field('Selected'), '0 / 24');
+    assert.match(run.view.view.text, /لم يكملوا يومين : 1/);
     assert.equal(guild.fullFetches, 1);
 
     // 2) فلتر مخصص من نافذة، ويشمل كل الصفحات.
@@ -224,21 +238,25 @@ async function testCommand() {
         isModalSubmit: () => true,
         fields: { getTextInputValue: (id) => (id === 'messages' ? '٢٠٠' : '3') }
     }));
-    await run.view.until(() => run.view.field('Selected Members') === '**5 / 24**', 'تحديد المخصص');
-    assert.match(run.view.field('Selection Mode'), /200 رسالة وتحت و 3 ساعة صوت وتحت/);
+    await run.view.until(() => run.view.field('Selected') === '5 / 24', 'تحديد المخصص');
+    assert.match(run.view.field('Filter'), /200 شات وتحت و 3 ساعة صوت وتحت/);
+
+    assert.ok(!run.view.has('tasfiyah_members_match'), 'زر المطابقة مخفي مع نوع واحد');
+    if (process.env.SHOW) run.view.show = true;
 
     // أكثر من نوع معًا، ثم مطابقة كل الأنواع.
     run.view.press('tasfiyah_members_filters', { values: ['custom', 'zero_messages'] });
+    await run.view.until(() => run.view.has('tasfiyah_members_match'), 'زر المطابقة مع نوعين');
     run.view.press('tasfiyah_members_match');
-    await run.view.until(() => run.view.field('Selected Members') === '**2 / 24**', 'مطابقة الكل');
+    await run.view.until(() => run.view.field('Selected') === '2 / 24', 'مطابقة الكل');
 
     // 3) المعاينة لا تنهار مع 60 رولًا، والتنفيذ يرجع للقائمة لجولة ثانية.
     run.view.press('tasfiyah_members_apply');
     await run.view.until(() => run.view.has('tasfiyah_preview_confirm'), 'المعاينة');
-    assert.ok(run.view.field('Roles').length <= 1024);
+    assert.equal(run.view.field('Roles'), '62');
     run.view.press('tasfiyah_preview_confirm');
-    await run.view.until(() => run.view.has('tasfiyah_members_filters') && run.view.field('الجولات'), 'الرجوع للقائمة');
-    assert.equal(run.view.field('Selected Members'), '**0 / 22**');
+    await run.view.until(() => run.view.has('tasfiyah_members_filters') && run.view.field('Rounds'), 'الرجوع للقائمة');
+    assert.equal(run.view.field('Selected'), '0 / 22');
     const first = guild.everyone.get('300000000000000000');
     assert.equal(first.roles.cache.size, 0, 'أزيل الحرفي والظاهري');
     assert.deepEqual(JSON.parse(fs.readFileSync(file('responsibilities.json'), 'utf8')).Chat.responsibles, ['300000000000000005']);
@@ -248,9 +266,9 @@ async function testCommand() {
     run.view.press('tasfiyah_members_apply');
     await run.view.until(() => run.view.has('tasfiyah_preview_confirm'), 'المعاينة الثانية');
     run.view.press('tasfiyah_preview_confirm');
-    await run.view.until(() => run.view.field('Selected Members') === '**0 / 17**', 'الجولة الثانية');
+    await run.view.until(() => run.view.field('Selected') === '0 / 17', 'الجولة الثانية');
     assert.equal(run.sent.length, 3);
-    const undoId = run.sent[1].view.components[0].components[0].custom_id;
+    const undoId = JSON.stringify(run.sent[1].view).match(/tasfiyah_undo_[^"]+/)[0];
     const stranger = run.sent[1].interaction(undoId, 'someone');
     stranger.guild = guild; stranger.guildId = GUILD;
     await command.handleUndoInteraction(stranger, client);
@@ -265,7 +283,7 @@ async function testCommand() {
     // 5) الإنهاء يحرر القفل.
     run.view.press('tasfiyah_members_cancel');
     await run.done;
-    assert.match(run.view.view.content, /2 جولة/);
+    assert.match(run.view.field('Rounds'), /^2$/);
 
     // 6) اختيار Administrator يسحبه، وعطل قاعدة البيانات يوقف العملية بدل حساب أصفار.
     const realNow = Date.now;
@@ -279,7 +297,7 @@ async function testCommand() {
     second.view.press('tasfiyah_members_apply');
     await second.view.until(() => second.view.has('tasfiyah_preview_confirm'), 'معاينة Administrator');
     second.view.press('tasfiyah_preview_confirm');
-    await second.view.until(() => second.view.has('tasfiyah_members_roles') && /اكتملت/.test(second.view.view.content || ''), 'اكتمال القائمة');
+    await second.view.until(() => second.view.has('tasfiyah_members_roles') && /اكتملت/.test(second.view.view.text), 'اكتمال القائمة');
     assert.equal(guild.everyone.get('400000000000000002').roles.cache.size, 0);
     const realBulk = database.getMonthlyStatsBulk;
     database.getMonthlyStatsBulk = async () => { throw new Error('disk'); };
@@ -287,7 +305,7 @@ async function testCommand() {
     await second.view.until(() => second.view.has('tasfiyah_roles_select'), 'الرجوع للرولات');
     second.view.press('tasfiyah_roles_select', { values: ['r-s'] });
     second.view.press('tasfiyah_roles_confirm');
-    await second.view.until(() => /تعذر قراءة نشاط/.test(second.view.view.content || ''), 'رسالة عطل القاعدة');
+    await second.view.until(() => /تعذر قراءة نشاط/.test(second.view.view.text), 'رسالة عطل القاعدة');
     database.getMonthlyStatsBulk = realBulk;
     second.view.press('tasfiyah_members_cancel');
     await second.done;
@@ -296,7 +314,7 @@ async function testCommand() {
     Date.now = () => realNow() + 120000;
     const third = await start('300000000000000020', ['admin']);
     await third.view.until(() => third.view.has('tasfiyah_roles_select'), 'قائمة الإداري');
-    assert.deepEqual(third.view.view.components[0].components[0].options.map((option) => option.value), ['r-s']);
+    assert.deepEqual(third.view.options('tasfiyah_roles_select'), ['r-s']);
     third.view.press('tasfiyah_roles_cancel');
     await third.done;
     Date.now = realNow;
